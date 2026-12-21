@@ -1,0 +1,30 @@
+-- Algebraic specifications for `ft8_lib_opt` mechanized theorems.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, cond, false, pos, true, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌
+from reals.Rational.Rat use ℚ, 𝟘, 𝟙, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌*◌ as ◌*ℚ◌
+
+-- Branchless 4-neighbor Costas tap delta over Z:
+--   4*c - (if hl then l else c) - (if hr then r else c)
+--       - (if hp then p else c) - (if hn then n else c)
+abbrev pub costas_tap_branchless : Bool → Bool → Bool → Bool → ℤ → ℤ → ℤ → ℤ → ℤ → ℤ
+costas_tap_branchless hl hr hp hn c l r p n =
+    let c4 = (c +ℤ c) +ℤ (c +ℤ c) in
+    let tl = cond hl l c in
+    let tr = cond hr r c in
+    let tp = cond hp p c in
+    let tn = cond hn n c in
+    ((c4 -ℤ tl) -ℤ tr) -ℤ (tp +ℤ tn)
+
+-- Reference branched Costas tap delta over Z:
+abbrev pub costas_tap_ref : Bool → Bool → Bool → Bool → ℤ → ℤ → ℤ → ℤ → ℤ → ℤ
+costas_tap_ref hl hr hp hn c l r p n =
+    let d1 = cond hl (c -ℤ l) (pos 0) in
+    let d2 = cond hr (c -ℤ r) (pos 0) in
+    let d3 = cond hp (c -ℤ p) (pos 0) in
+    let d4 = cond hn (c -ℤ n) (pos 0) in
+    d1 +ℤ d2 +ℤ d3 +ℤ d4
+
+-- LLR affine magnitude map over Q: mag(u) = u * half - offset
+abbrev pub wf_mag_opt_q : ℚ → ℚ → ℚ → ℚ
+wf_mag_opt_q half off u = u *ℚ half -ℚ off

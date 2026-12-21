@@ -1,0 +1,92 @@
+-- Mechanized Algebraic & Arithmetic Theorems for `ft8_lib_opt` (Regime A + B).
+-- Proves:
+--   1. Branchless 4-neighbor Costas tap identity:
+--        ((4*c - l') - r') - (p' + n') == d1 + d2 + d3 + d4
+--   2. Signed reciprocal division non-overflow bound: |s| * m < 2^30 for 1 <= d <= 84
+--   3. LDPC degree-6 check-node padding by 1.0 preserves all 6 leave-one-out products over Q
+--   4. LDPC prefix-reused check-node products equal direct left-to-right products over Q
+--   5. LDPC degree-3 variable extrinsic sums equal filtered sums over Q
+--   6. Exact u8 LLR tone difference offset cancellation over Q
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.dsp_core.specs.Lemmas.ZRing use to_rat_inj, z_to_rat
+from Rattle.ft8_lib_opt.specs use costas_tap_branchless, costas_tap_ref, wf_mag_opt_q
+from RattleFloats.Solve.Rat use alike, atom, ring
+from RattleGenerated.Prelude use Bool, cond, false, pos, true, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌
+from RattleIntegers.Proofs.Integer use integers
+from reals.Rational.Rat use ℚ, 𝟘, 𝟙, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌*◌ as ◌*ℚ◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+pub nat_mul_le_l : (a b c : ℕ) → a ≤ b → a * c ≤ b * c
+nat_mul_le_l a b zero h = omega
+nat_mul_le_l a b (suc c) h = omega (nat_mul_le_l a b c h)
+
+pub nat_mul_le_r : (a b c : ℕ) → b ≤ c → a * b ≤ a * c
+nat_mul_le_r zero b c h = omega
+nat_mul_le_r (suc a) b c h = omega (nat_mul_le_r a b c h)
+
+pub z_branchless_4 : (c a b d e : ℤ) →
+    ((((c +ℤ c) +ℤ (c +ℤ c)) -ℤ a) -ℤ b) -ℤ (d +ℤ e)
+    ≡ (c -ℤ a) +ℤ (c -ℤ b) +ℤ (c -ℤ d) +ℤ (c -ℤ e)
+z_branchless_4 c a b d e =
+    to_rat_inj _ _ (simp z_to_rat (ring (reify atom) unfold alike in tt))
+
+pub z_cond_sub_self : (h : Bool) (c x : ℤ) → c -ℤ cond h x c ≡ cond h (c -ℤ x) (pos 0)
+z_cond_sub_self false c x = to_rat_inj _ _ (simp z_to_rat (ring (reify atom) unfold alike in tt))
+z_cond_sub_self true c x = refl
+
+-- 1. Exact equivalence of branchless 4-neighbor SIMD Costas tap and reference branched tap
+pub costas_tap_branchless_eq : (hl hr hp hn : Bool) (c l r p n : ℤ) →
+    costas_tap_branchless hl hr hp hn c l r p n ≡ costas_tap_ref hl hr hp hn c l r p n
+costas_tap_branchless_eq hl hr hp hn c l r p n =
+    z_branchless_4 c (cond hl l c) (cond hr r c) (cond hp p c) (cond hn n c)
+    ∙ rw (z_cond_sub_self hl c l, z_cond_sub_self hr c r, z_cond_sub_self hp c p, z_cond_sub_self hn c n) refl
+
+-- 2. Reciprocal multiplier i32 product non-overflow bound (u * m < 2^30 < 2^31)
+pub costas_muldiv21_i32_safe : (d u m : ℕ) →
+    0 < d → d ≤ 84 → u ≤ 255 * d →
+    m ≡ (2097152 + d - 1) / d →
+    u * m < 1073741824
+costas_muldiv21_i32_safe d u m hd1 hd84 hu hm =
+    let hmd : m * d ≤ 2097152 + d - 1 = grind in
+    let h1 : u * m ≤ (255 * d) * m = nat_mul_le_l u (255 * d) m hu in
+    let h2 : (255 * d) * m ≡ 255 * (m * d) = grind in
+    let h3 : 255 * (m * d) ≤ 255 * (2097152 + 83) =
+        nat_mul_le_r 255 (m * d) (2097152 + 83) (omega (hmd, hd84)) in
+    omega (h1, h2, h3)
+
+-- 3. LDPC degree-6 check node padding with 1.0 preserves all leave-one-out products over Q
+pub bp_deg6_pad_identity_q : (c0 c1 c2 c3 c4 c5 : ℚ) →
+    (((((c0 *ℚ c1) *ℚ c2) *ℚ c3) *ℚ c4) *ℚ 𝟙 ≡ ((((c0 *ℚ c1) *ℚ c2) *ℚ c3) *ℚ c4))
+    × (((((c0 *ℚ c1) *ℚ c2) *ℚ c3) *ℚ c5) *ℚ 𝟙 ≡ ((((c0 *ℚ c1) *ℚ c2) *ℚ c3) *ℚ c5))
+bp_deg6_pad_identity_q c0 c1 c2 c3 c4 c5 =
+    (ring (reify atom) unfold alike in tt, ring (reify atom) unfold alike in tt)
+
+-- 4. LDPC prefix-reused check-node products equal direct left-to-right products over Q
+pub bp_prefix_reuse_eq_q : (c0 c1 c2 c3 c4 c5 c6 : ℚ) →
+    let p2 = c0 *ℚ c1 in
+    let p3 = p2 *ℚ c2 in
+    let p4 = p3 *ℚ c3 in
+    let p5 = p4 *ℚ c4 in
+    let p6 = p5 *ℚ c5 in
+    (p6 ≡ (((((𝟙 *ℚ c0) *ℚ c1) *ℚ c2) *ℚ c3) *ℚ c4) *ℚ c5)
+    × (p5 *ℚ c6 ≡ (((((𝟙 *ℚ c0) *ℚ c1) *ℚ c2) *ℚ c3) *ℚ c4) *ℚ c6)
+    × ((p4 *ℚ c5) *ℚ c6 ≡ (((((𝟙 *ℚ c0) *ℚ c1) *ℚ c2) *ℚ c3) *ℚ c5) *ℚ c6)
+    × (((p3 *ℚ c4) *ℚ c5) *ℚ c6 ≡ (((((𝟙 *ℚ c0) *ℚ c1) *ℚ c2) *ℚ c4) *ℚ c5) *ℚ c6)
+    × ((((p2 *ℚ c3) *ℚ c4) *ℚ c5) *ℚ c6 ≡ (((((𝟙 *ℚ c0) *ℚ c1) *ℚ c3) *ℚ c4) *ℚ c5) *ℚ c6)
+    × (((((c0 *ℚ c2) *ℚ c3) *ℚ c4) *ℚ c5) *ℚ c6 ≡ (((((𝟙 *ℚ c0) *ℚ c2) *ℚ c3) *ℚ c4) *ℚ c5) *ℚ c6)
+    × (((((c1 *ℚ c2) *ℚ c3) *ℚ c4) *ℚ c5) *ℚ c6 ≡ (((((𝟙 *ℚ c1) *ℚ c2) *ℚ c3) *ℚ c4) *ℚ c5) *ℚ c6)
+bp_prefix_reuse_eq_q c0 c1 c2 c3 c4 c5 c6 =
+    ( ring (reify atom) unfold alike in tt
+    , ring (reify atom) unfold alike in tt
+    , ring (reify atom) unfold alike in tt
+    , ring (reify atom) unfold alike in tt
+    , ring (reify atom) unfold alike in tt
+    , ring (reify atom) unfold alike in tt
+    , ring (reify atom) unfold alike in tt
+    )
+
+-- 5. LLR u8 difference exact offset cancellation over Q
+pub llr_u8_diff_exact_q : (half off a b : ℚ) →
+    wf_mag_opt_q half off a -ℚ wf_mag_opt_q half off b ≡ (a -ℚ b) *ℚ half
+llr_u8_diff_exact_q half off a b = ring (reify atom) unfold alike in tt

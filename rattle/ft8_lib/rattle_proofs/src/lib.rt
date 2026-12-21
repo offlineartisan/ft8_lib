@@ -1,0 +1,591 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! C ABI bridge for proved `ft8_lib` Regime A + B kernels (`base` and `opt`).
+
+ghost { from native.List use get_or };
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ft8_lib_rattle_compute_crc_base(message: &[u8], num_bits: usize) -> u16
+    requires {
+        (num_bits ≤ 1024)
+        × ((num_bits + 7) / 8 ≤ length message.now)
+    }
+    ensures { result < 16384 }
+{
+    ft8_lib_base::ftx_compute_crc_base(message, num_bits)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ft8_lib_rattle_encode174_base(
+    message: &[u8],
+    generator: &[u8],
+    codeword: &mut [u8],
+)
+    requires {
+        (12 ≤ length message.now)
+        × (996 ≤ length generator.now)
+        × (22 ≤ length codeword.old)
+    }
+    ensures { length codeword.new ≡ length codeword.old }
+{
+    ft8_lib_base::encode174_base(message, generator, codeword);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ft8_lib_rattle_bp_decode_base(
+    codeword: &[f32],
+    nm: &[u8],
+    mn: &[u8],
+    num_rows: &[u8],
+    tov: &mut [f32],
+    toc: &mut [f32],
+    max_iters: i32,
+    plain: &mut [u8],
+) -> i32
+    requires {
+        (174 ≤ length codeword.now)
+        × (581 ≤ length nm.now)
+        × (522 ≤ length mn.now)
+        × (83 ≤ length num_rows.now)
+        × (522 ≤ length tov.old)
+        × (581 ≤ length toc.old)
+        × (174 ≤ length plain.old)
+        × (pos 0 ≤ℤ max_iters)
+        × (max_iters ≤ℤ pos 1000)
+        × ((m : ℕ) → m < 83 → get_or num_rows.now m 0 ≤ 7)
+        × ((m : ℕ) → (i : ℕ) → m < 83 → i < get_or num_rows.now m 0 →
+            (0 < get_or nm.now (m * 7 + i) 0) × (get_or nm.now (m * 7 + i) 0 ≤ 174))
+        × ((k : ℕ) → k < 522 →
+            (0 < get_or mn.now k 0) × (get_or mn.now k 0 ≤ 83))
+    }
+    ensures {
+        (length tov.new ≡ length tov.old)
+        × (length toc.new ≡ length toc.old)
+        × (length plain.new ≡ length plain.old)
+        × (pos 0 ≤ℤ result)
+        × (result ≤ℤ pos 83)
+    }
+{
+    ft8_lib_base::bp_decode_base(codeword, nm, mn, num_rows, tov, toc, max_iters, plain)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ft8_lib_rattle_ldpc_decode_base(
+    codeword: &[f32],
+    nm: &[u8],
+    mn: &[u8],
+    num_rows: &[u8],
+    m_buf: &mut [f32],
+    e_buf: &mut [f32],
+    max_iters: i32,
+    plain: &mut [u8],
+) -> i32
+    requires {
+        (174 ≤ length codeword.now)
+        × (581 ≤ length nm.now)
+        × (522 ≤ length mn.now)
+        × (83 ≤ length num_rows.now)
+        × (14442 ≤ length m_buf.old)
+        × (14442 ≤ length e_buf.old)
+        × (174 ≤ length plain.old)
+        × (pos 0 ≤ℤ max_iters)
+        × (max_iters ≤ℤ pos 1000)
+        × ((m : ℕ) → m < 83 → get_or num_rows.now m 0 ≤ 7)
+        × ((m : ℕ) → (i : ℕ) → m < 83 → i < get_or num_rows.now m 0 →
+            (0 < get_or nm.now (m * 7 + i) 0) × (get_or nm.now (m * 7 + i) 0 ≤ 174))
+        × ((k : ℕ) → k < 522 →
+            (0 < get_or mn.now k 0) × (get_or mn.now k 0 ≤ 83))
+    }
+    ensures {
+        (length m_buf.new ≡ length m_buf.old)
+        × (length e_buf.new ≡ length e_buf.old)
+        × (length plain.new ≡ length plain.old)
+        × (pos 0 ≤ℤ result)
+        × (result ≤ℤ pos 83)
+    }
+{
+    ft8_lib_base::ldpc_decode_base(codeword, nm, mn, num_rows, m_buf, e_buf, max_iters, plain)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ft8_lib_rattle_ft8_sync_scores_row_base(
+    mag: &[u8],
+    num_blocks: usize,
+    num_bins: usize,
+    time_osr: usize,
+    freq_osr: usize,
+    time_sub: usize,
+    freq_sub: usize,
+    time_offset: i32,
+    scores: &mut [i16],
+) -> usize
+    requires {
+        (0 < num_blocks)
+        × (num_blocks < 4096)
+        × (8 ≤ num_bins)
+        × (num_bins < 4096)
+        × (0 < time_osr)
+        × (time_osr ≤ 16)
+        × (0 < freq_osr)
+        × (freq_osr ≤ 16)
+        × (time_sub < time_osr)
+        × (freq_sub < freq_osr)
+        × ((pos 0 -ℤ pos 100) ≤ℤ time_offset)
+        × (time_offset ≤ℤ pos 100)
+        × (num_blocks * (time_osr * freq_osr * num_bins) ≤ length mag.now)
+        × (num_bins - 7 ≤ length scores.old)
+    }
+    ensures {
+        (length scores.new ≡ length scores.old)
+        × (result ≡ num_bins - 7)
+    }
+{
+    ft8_lib_base::ft8_sync_scores_row_base(
+        mag, num_blocks, num_bins, time_osr, freq_osr, time_sub, freq_sub, time_offset, scores,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ft8_lib_rattle_ft4_sync_scores_row_base(
+    mag: &[u8],
+    num_blocks: usize,
+    num_bins: usize,
+    time_osr: usize,
+    freq_osr: usize,
+    time_sub: usize,
+    freq_sub: usize,
+    time_offset: i32,
+    scores: &mut [i16],
+) -> usize
+    requires {
+        (0 < num_blocks)
+        × (num_blocks < 4096)
+        × (4 ≤ num_bins)
+        × (num_bins < 4096)
+        × (0 < time_osr)
+        × (time_osr ≤ 16)
+        × (0 < freq_osr)
+        × (freq_osr ≤ 16)
+        × (time_sub < time_osr)
+        × (freq_sub < freq_osr)
+        × ((pos 0 -ℤ pos 100) ≤ℤ time_offset)
+        × (time_offset ≤ℤ pos 100)
+        × (num_blocks * (time_osr * freq_osr * num_bins) ≤ length mag.now)
+        × (num_bins - 3 ≤ length scores.old)
+    }
+    ensures {
+        (length scores.new ≡ length scores.old)
+        × (result ≡ num_bins - 3)
+    }
+{
+    ft8_lib_base::ft4_sync_scores_row_base(
+        mag, num_blocks, num_bins, time_osr, freq_osr, time_sub, freq_sub, time_offset, scores,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ft8_lib_rattle_ft8_extract_norm_base(
+    mag: &[u8],
+    num_blocks: usize,
+    num_bins: usize,
+    time_osr: usize,
+    freq_osr: usize,
+    time_sub: usize,
+    freq_sub: usize,
+    time_offset: i32,
+    freq_offset: usize,
+    log174: &mut [f32],
+)
+    requires {
+        (0 < num_blocks)
+        × (num_blocks < 4096)
+        × (8 ≤ num_bins)
+        × (num_bins < 4096)
+        × (0 < time_osr)
+        × (time_osr ≤ 16)
+        × (0 < freq_osr)
+        × (freq_osr ≤ 16)
+        × (time_sub < time_osr)
+        × (freq_sub < freq_osr)
+        × (freq_offset + 8 ≤ num_bins)
+        × ((pos 0 -ℤ pos 100) ≤ℤ time_offset)
+        × (time_offset ≤ℤ pos 100)
+        × (num_blocks * (time_osr * freq_osr * num_bins) ≤ length mag.now)
+        × (174 ≤ length log174.old)
+    }
+    ensures { length log174.new ≡ length log174.old }
+{
+    ft8_lib_base::ft8_extract_norm_base(
+        mag, num_blocks, num_bins, time_osr, freq_osr,
+        time_sub, freq_sub, time_offset, freq_offset, log174,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ft8_lib_rattle_ft4_extract_norm_base(
+    mag: &[u8],
+    num_blocks: usize,
+    num_bins: usize,
+    time_osr: usize,
+    freq_osr: usize,
+    time_sub: usize,
+    freq_sub: usize,
+    time_offset: i32,
+    freq_offset: usize,
+    log174: &mut [f32],
+)
+    requires {
+        (0 < num_blocks)
+        × (num_blocks < 4096)
+        × (4 ≤ num_bins)
+        × (num_bins < 4096)
+        × (0 < time_osr)
+        × (time_osr ≤ 16)
+        × (0 < freq_osr)
+        × (freq_osr ≤ 16)
+        × (time_sub < time_osr)
+        × (freq_sub < freq_osr)
+        × (freq_offset + 4 ≤ num_bins)
+        × ((pos 0 -ℤ pos 100) ≤ℤ time_offset)
+        × (time_offset ≤ℤ pos 100)
+        × (num_blocks * (time_osr * freq_osr * num_bins) ≤ length mag.now)
+        × (174 ≤ length log174.old)
+    }
+    ensures { length log174.new ≡ length log174.old }
+{
+    ft8_lib_base::ft4_extract_norm_base(
+        mag, num_blocks, num_bins, time_osr, freq_osr,
+        time_sub, freq_sub, time_offset, freq_offset, log174,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ft8_lib_rattle_ft8_sync_scores_row_opt(
+    mag: &[u8],
+    num_blocks: usize,
+    num_bins: usize,
+    time_osr: usize,
+    freq_osr: usize,
+    time_sub: usize,
+    freq_sub: usize,
+    time_offset: i32,
+    scores: &mut [i16],
+) -> usize
+    requires {
+        (0 < num_blocks)
+        × (num_blocks < 4096)
+        × (8 ≤ num_bins)
+        × (num_bins < 4096)
+        × (0 < time_osr)
+        × (time_osr ≤ 16)
+        × (0 < freq_osr)
+        × (freq_osr ≤ 16)
+        × (time_sub < time_osr)
+        × (freq_sub < freq_osr)
+        × ((pos 0 -ℤ pos 100) ≤ℤ time_offset)
+        × (time_offset ≤ℤ pos 100)
+        × (num_blocks * (time_osr * freq_osr * num_bins) ≤ length mag.now)
+        × (num_bins - 7 ≤ length scores.old)
+    }
+    ensures {
+        (length scores.new ≡ length scores.old)
+        × (result ≡ num_bins - 7)
+    }
+{
+    ft8_lib_opt::ft8_sync_scores_row_opt(
+        mag, num_blocks, num_bins, time_osr, freq_osr, time_sub, freq_sub, time_offset, scores,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ft8_lib_rattle_ft4_sync_scores_row_opt(
+    mag: &[u8],
+    num_blocks: usize,
+    num_bins: usize,
+    time_osr: usize,
+    freq_osr: usize,
+    time_sub: usize,
+    freq_sub: usize,
+    time_offset: i32,
+    scores: &mut [i16],
+) -> usize
+    requires {
+        (0 < num_blocks)
+        × (num_blocks < 4096)
+        × (4 ≤ num_bins)
+        × (num_bins < 4096)
+        × (0 < time_osr)
+        × (time_osr ≤ 16)
+        × (0 < freq_osr)
+        × (freq_osr ≤ 16)
+        × (time_sub < time_osr)
+        × (freq_sub < freq_osr)
+        × ((pos 0 -ℤ pos 100) ≤ℤ time_offset)
+        × (time_offset ≤ℤ pos 100)
+        × (num_blocks * (time_osr * freq_osr * num_bins) ≤ length mag.now)
+        × (num_bins - 3 ≤ length scores.old)
+    }
+    ensures {
+        (length scores.new ≡ length scores.old)
+        × (result ≡ num_bins - 3)
+    }
+{
+    ft8_lib_opt::ft4_sync_scores_row_opt(
+        mag, num_blocks, num_bins, time_osr, freq_osr, time_sub, freq_sub, time_offset, scores,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ft8_lib_rattle_compute_crc_opt(
+    message: &[u8],
+    crc14_lut: &[u16],
+    num_bits: usize,
+) -> u16
+    requires {
+        (num_bits ≤ 1024)
+        × ((num_bits + 7) / 8 ≤ length message.now)
+        × (256 ≤ length crc14_lut.now)
+    }
+    ensures { result < 16384 }
+{
+    ft8_lib_opt::ftx_compute_crc_opt(message, crc14_lut, num_bits)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ft8_lib_rattle_ft8_encode_opt(
+    payload: &[u8],
+    crc14_lut: &[u16],
+    gen_lo: &[u64],
+    gen_hi: &[u32],
+    tones: &mut [u8],
+)
+    requires {
+        (10 ≤ length payload.now)
+        × (256 ≤ length crc14_lut.now)
+        × (83 ≤ length gen_lo.now)
+        × (83 ≤ length gen_hi.now)
+        × (79 ≤ length tones.old)
+    }
+    ensures { length tones.new ≡ length tones.old }
+{
+    ft8_lib_opt::ft8_encode_opt(payload, crc14_lut, gen_lo, gen_hi, tones);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ft8_lib_rattle_ft4_encode_opt(
+    payload: &[u8],
+    crc14_lut: &[u16],
+    gen_lo: &[u64],
+    gen_hi: &[u32],
+    tones: &mut [u8],
+)
+    requires {
+        (10 ≤ length payload.now)
+        × (256 ≤ length crc14_lut.now)
+        × (83 ≤ length gen_lo.now)
+        × (83 ≤ length gen_hi.now)
+        × (105 ≤ length tones.old)
+    }
+    ensures { length tones.new ≡ length tones.old }
+{
+    ft8_lib_opt::ft4_encode_opt(payload, crc14_lut, gen_lo, gen_hi, tones);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ft8_lib_rattle_bp_decode_opt(
+    codeword: &[f32],
+    nm_pad: &[u8],
+    edge_to_toc: &[u16],
+    toc_to_tov: &[u16],
+    cw_pad: &mut [f32],
+    tov_soa: &mut [f32],
+    toc_soa: &mut [f32],
+    tmp_c: &mut [f32],
+    tmp_v: &mut [f32],
+    plain_pad: &mut [u8],
+    max_iters: i32,
+) -> i32
+    requires {
+        (174 ≤ length codeword.now)
+        × (581 ≤ length nm_pad.now)
+        × (528 ≤ length edge_to_toc.now)
+        × (616 ≤ length toc_to_tov.now)
+        × (176 ≤ length cw_pad.old)
+        × (529 ≤ length tov_soa.old)
+        × (617 ≤ length toc_soa.old)
+        × (529 ≤ length tmp_c.old)
+        × (617 ≤ length tmp_v.old)
+        × (176 ≤ length plain_pad.old)
+        × (pos 0 ≤ℤ max_iters)
+        × (max_iters ≤ℤ pos 1000)
+        × ((i : ℕ) → i < length nm_pad.now → get_or nm_pad.now i 0 < 175)
+        × ((i : ℕ) → i < length edge_to_toc.now → get_or edge_to_toc.now i 0 < 617)
+        × ((i : ℕ) → i < length toc_to_tov.now → get_or toc_to_tov.now i 0 < 529)
+    }
+    ensures {
+        (length cw_pad.new ≡ length cw_pad.old)
+        × (length tov_soa.new ≡ length tov_soa.old)
+        × (length toc_soa.new ≡ length toc_soa.old)
+        × (length tmp_c.new ≡ length tmp_c.old)
+        × (length tmp_v.new ≡ length tmp_v.old)
+        × (length plain_pad.new ≡ length plain_pad.old)
+        × (pos 0 ≤ℤ result)
+        × (result ≤ℤ pos 83)
+    }
+{
+    ft8_lib_opt::bp_decode_opt(
+        codeword, nm_pad, edge_to_toc, toc_to_tov,
+        cw_pad, tov_soa, toc_soa, tmp_c, tmp_v, plain_pad, max_iters,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ft8_lib_rattle_ft8_extract_norm_opt(
+    mag: &[u8],
+    num_blocks: usize,
+    num_bins: usize,
+    time_osr: usize,
+    freq_osr: usize,
+    time_sub: usize,
+    freq_sub: usize,
+    time_offset: i32,
+    freq_offset: usize,
+    log174: &mut [f32],
+)
+    requires {
+        (0 < num_blocks)
+        × (num_blocks < 4096)
+        × (8 ≤ num_bins)
+        × (num_bins < 4096)
+        × (0 < time_osr)
+        × (time_osr ≤ 16)
+        × (0 < freq_osr)
+        × (freq_osr ≤ 16)
+        × (time_sub < time_osr)
+        × (freq_sub < freq_osr)
+        × (freq_offset + 8 ≤ num_bins)
+        × ((pos 0 -ℤ pos 100) ≤ℤ time_offset)
+        × (time_offset ≤ℤ pos 100)
+        × (num_blocks * (time_osr * freq_osr * num_bins) ≤ length mag.now)
+        × (174 ≤ length log174.old)
+    }
+    ensures { length log174.new ≡ length log174.old }
+{
+    ft8_lib_opt::ft8_extract_norm_opt(
+        mag, num_blocks, num_bins, time_osr, freq_osr,
+        time_sub, freq_sub, time_offset, freq_offset, log174,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ft8_lib_rattle_ft4_extract_norm_opt(
+    mag: &[u8],
+    num_blocks: usize,
+    num_bins: usize,
+    time_osr: usize,
+    freq_osr: usize,
+    time_sub: usize,
+    freq_sub: usize,
+    time_offset: i32,
+    freq_offset: usize,
+    log174: &mut [f32],
+)
+    requires {
+        (0 < num_blocks)
+        × (num_blocks < 4096)
+        × (4 ≤ num_bins)
+        × (num_bins < 4096)
+        × (0 < time_osr)
+        × (time_osr ≤ 16)
+        × (0 < freq_osr)
+        × (freq_osr ≤ 16)
+        × (time_sub < time_osr)
+        × (freq_sub < freq_osr)
+        × (freq_offset + 4 ≤ num_bins)
+        × ((pos 0 -ℤ pos 100) ≤ℤ time_offset)
+        × (time_offset ≤ℤ pos 100)
+        × (num_blocks * (time_osr * freq_osr * num_bins) ≤ length mag.now)
+        × (174 ≤ length log174.old)
+    }
+    ensures { length log174.new ≡ length log174.old }
+{
+    ft8_lib_opt::ft4_extract_norm_opt(
+        mag, num_blocks, num_bins, time_osr, freq_osr,
+        time_sub, freq_sub, time_offset, freq_offset, log174,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ft8_lib_rattle_ft8_decode_candidate_opt(
+    mag: &[u8],
+    num_blocks: usize,
+    num_bins: usize,
+    time_osr: usize,
+    freq_osr: usize,
+    time_sub: usize,
+    freq_sub: usize,
+    time_offset: i32,
+    freq_offset: usize,
+    nm_pad: &[u8],
+    edge_to_toc: &[u16],
+    toc_to_tov: &[u16],
+    log174: &mut [f32],
+    cw_pad: &mut [f32],
+    tov_soa: &mut [f32],
+    toc_soa: &mut [f32],
+    tmp_c: &mut [f32],
+    tmp_v: &mut [f32],
+    plain_pad: &mut [u8],
+    max_iters: i32,
+) -> i32
+    requires {
+        (0 < num_blocks)
+        × (num_blocks < 4096)
+        × (8 ≤ num_bins)
+        × (num_bins < 4096)
+        × (0 < time_osr)
+        × (time_osr ≤ 16)
+        × (0 < freq_osr)
+        × (freq_osr ≤ 16)
+        × (time_sub < time_osr)
+        × (freq_sub < freq_osr)
+        × (freq_offset + 8 ≤ num_bins)
+        × ((pos 0 -ℤ pos 100) ≤ℤ time_offset)
+        × (time_offset ≤ℤ pos 100)
+        × (num_blocks * (time_osr * freq_osr * num_bins) ≤ length mag.now)
+        × (581 ≤ length nm_pad.now)
+        × (528 ≤ length edge_to_toc.now)
+        × (616 ≤ length toc_to_tov.now)
+        × (174 ≤ length log174.old)
+        × (176 ≤ length cw_pad.old)
+        × (529 ≤ length tov_soa.old)
+        × (617 ≤ length toc_soa.old)
+        × (529 ≤ length tmp_c.old)
+        × (617 ≤ length tmp_v.old)
+        × (176 ≤ length plain_pad.old)
+        × (pos 0 ≤ℤ max_iters)
+        × (max_iters ≤ℤ pos 1000)
+        × ((i : ℕ) → i < length nm_pad.now → get_or nm_pad.now i 0 < 175)
+        × ((i : ℕ) → i < length edge_to_toc.now → get_or edge_to_toc.now i 0 < 617)
+        × ((i : ℕ) → i < length toc_to_tov.now → get_or toc_to_tov.now i 0 < 529)
+    }
+    ensures {
+        (length log174.new ≡ length log174.old)
+        × (length cw_pad.new ≡ length cw_pad.old)
+        × (length tov_soa.new ≡ length tov_soa.old)
+        × (length toc_soa.new ≡ length toc_soa.old)
+        × (length tmp_c.new ≡ length tmp_c.old)
+        × (length tmp_v.new ≡ length tmp_v.old)
+        × (length plain_pad.new ≡ length plain_pad.old)
+        × (pos 0 ≤ℤ result)
+        × (result ≤ℤ pos 83)
+    }
+{
+    ft8_lib_opt::ft8_decode_candidate_opt(
+        mag, num_blocks, num_bins, time_osr, freq_osr,
+        time_sub, freq_sub, time_offset, freq_offset,
+        nm_pad, edge_to_toc, toc_to_tov,
+        log174, cw_pad, tov_soa, toc_soa, tmp_c, tmp_v, plain_pad, max_iters,
+    )
+}

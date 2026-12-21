@@ -1,0 +1,189 @@
+-- Mechanized Algebraic & Arithmetic Theorems for `ft8_lib` (Regime A + B).
+-- Covers:
+--   1. GF(2) parity-check involution, commutativity, associativity, and linearity
+--   2. fast_tanh / fast_atanh numerator odd symmetry and denominator even symmetry over Q
+--   3. Costas sync score i16 no-overflow bounds (FT8 84 taps, FT4 64 taps) and average bounds
+--   4. Exact multiplicative reciprocal division (shift = 21) for Costas sync scores
+--   5. CRC-14 shift-XOR range invariants (< 2^14 = 16384)
+--   6. Exact LLR tone difference cancellation over Q
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.ft8_lib_base.specs use atanh_den_q, atanh_num_q, crc14_step, tanh_den_q, tanh_num_q, wf_mag_q
+from RattleFloats.Solve.Rat use alike, atom, ring
+from RattleGenerated.Prelude use Bool, bit_and, bit_xor, cond, eqb, false, inl, inr, pos, true, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌, ◌⊎◌
+from RattleIntegers.Proofs.Integer use integers
+from native.Bits use bit_and-le_right, bit_xor-zero, bit_xor_assoc, bit_xor_cancel_right, bit_xor_comm
+from reals.Rational.Rat use ℚ, 𝟘, 𝟙, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌*◌ as ◌*ℚ◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- Helper arithmetic lemmas over N
+-- ---------------------------------------------------------------------------
+
+pub nat_mul_le_l : (a b c : ℕ) → a ≤ b → a * c ≤ b * c
+nat_mul_le_l a b zero h = omega
+nat_mul_le_l a b (suc c) h = omega (nat_mul_le_l a b c h)
+
+pub nat_mul_le_r : (a b c : ℕ) → b ≤ c → a * b ≤ a * c
+nat_mul_le_r zero b c h = omega
+nat_mul_le_r (suc a) b c h = omega (nat_mul_le_r a b c h)
+
+pub nat_mul_add : (a b c : ℕ) → a * (b + c) ≡ a * b + a * c
+nat_mul_add zero b c = omega
+nat_mul_add (suc a) b c = omega (nat_mul_add a b c)
+
+pub nat_div_mul_le : (a d : ℕ) → 0 < d → (a / d) * d ≤ a
+nat_div_mul_le a d hd = grind
+
+pub nat_div_exact_bounds : (u k q : ℕ) → 0 < k → q * k ≤ u → u < (q + 1) * k → u / k ≡ q
+nat_div_exact_bounds u k q hk hlo hhi = grind
+
+-- ---------------------------------------------------------------------------
+-- 1. GF(2) Parity-Check Involution, Commutativity, Associativity & Linearity
+-- ---------------------------------------------------------------------------
+
+pub gf2_xor_involution : (a b : ℕ) → bit_xor (bit_xor a b) b ≡ a
+gf2_xor_involution a b = bit_xor_cancel_right a b
+
+pub gf2_xor_comm : (a b : ℕ) → bit_xor a b ≡ bit_xor b a
+gf2_xor_comm a b = bit_xor_comm a b
+
+pub gf2_xor_assoc : (a b c : ℕ) → bit_xor (bit_xor a b) c ≡ bit_xor a (bit_xor b c)
+gf2_xor_assoc a b c = bit_xor_assoc a b c
+
+pub gf2_xor_zero_id : (a : ℕ) → bit_xor a 0 ≡ a
+gf2_xor_zero_id a = bit_xor-zero a
+
+pub gf2_parity_linearity : (a b c d : ℕ) →
+    bit_xor (bit_xor a b) (bit_xor c d) ≡ bit_xor (bit_xor a c) (bit_xor b d)
+gf2_parity_linearity a b c d = grind (bit_xor_assoc, bit_xor_comm)
+
+pub gf2_parity_self_cancel : (a : ℕ) → bit_xor a a ≡ 0
+gf2_parity_self_cancel a =
+    let h0 : bit_xor 0 a ≡ a = bit_xor_comm 0 a ∙ bit_xor-zero a in
+    ap (λ x. bit_xor x a) (sym h0) ∙ bit_xor_cancel_right 0 a
+
+-- ---------------------------------------------------------------------------
+-- 2. fast_tanh & fast_atanh Odd/Even Symmetry over Q
+-- ---------------------------------------------------------------------------
+
+pub fast_tanh_num_odd_q : (c945 c105 x : ℚ) →
+    tanh_num_q c945 c105 (𝟘 -ℚ x) ≡ 𝟘 -ℚ tanh_num_q c945 c105 x
+fast_tanh_num_odd_q c945 c105 x = ring (reify atom) unfold alike in tt
+
+pub fast_tanh_den_even_q : (c945 c420 c15 x : ℚ) →
+    tanh_den_q c945 c420 c15 (𝟘 -ℚ x) ≡ tanh_den_q c945 c420 c15 x
+fast_tanh_den_even_q c945 c420 c15 x = ring (reify atom) unfold alike in tt
+
+pub fast_tanh_zero_q : (c945 c105 : ℚ) → tanh_num_q c945 c105 𝟘 ≡ 𝟘
+fast_tanh_zero_q c945 c105 = ring (reify atom) unfold alike in tt
+
+pub fast_atanh_num_odd_q : (c945 cn735 c64 x : ℚ) →
+    atanh_num_q c945 cn735 c64 (𝟘 -ℚ x) ≡ 𝟘 -ℚ atanh_num_q c945 cn735 c64 x
+fast_atanh_num_odd_q c945 cn735 c64 x = ring (reify atom) unfold alike in tt
+
+pub fast_atanh_den_even_q : (c945 cn1050 c225 x : ℚ) →
+    atanh_den_q c945 cn1050 c225 (𝟘 -ℚ x) ≡ atanh_den_q c945 cn1050 c225 x
+fast_atanh_den_even_q c945 cn1050 c225 x = ring (reify atom) unfold alike in tt
+
+pub fast_atanh_zero_q : (c945 cn735 c64 : ℚ) → atanh_num_q c945 cn735 c64 𝟘 ≡ 𝟘
+fast_atanh_zero_q c945 cn735 c64 = ring (reify atom) unfold alike in tt
+
+-- ---------------------------------------------------------------------------
+-- 3. Costas Sync Score Bounds (FT8 <= 84 taps, FT4 <= 64 taps)
+-- ---------------------------------------------------------------------------
+
+pub costas_diff_bounds : (c n : ℤ) →
+    (pos 0 ≤ℤ c) → (c ≤ℤ pos 255) →
+    (pos 0 ≤ℤ n) → (n ≤ℤ pos 255) →
+    ((pos 0 -ℤ pos 255) ≤ℤ (c -ℤ n)) × ((c -ℤ n) ≤ℤ pos 255)
+costas_diff_bounds c n hc0 hc1 hn0 hn1 = grind integers
+
+pub ft8_costas_i16_safe : (taps : ℕ) (s : ℤ) →
+    taps ≤ 84 →
+    ((pos 0 -ℤ (pos (taps * 255))) ≤ℤ s) →
+    (s ≤ℤ pos (taps * 255)) →
+    ((pos 0 -ℤ pos 32768) ≤ℤ s) × (s ≤ℤ pos 32767)
+ft8_costas_i16_safe taps s ht hlo hhi = grind integers
+
+pub ft4_costas_i16_safe : (taps : ℕ) (s : ℤ) →
+    taps ≤ 64 →
+    ((pos 0 -ℤ (pos (taps * 255))) ≤ℤ s) →
+    (s ≤ℤ pos (taps * 255)) →
+    ((pos 0 -ℤ pos 32768) ≤ℤ s) × (s ≤ℤ pos 32767)
+ft4_costas_i16_safe taps s ht hlo hhi = grind integers
+
+pub costas_avg_bound_nat : (u d : ℕ) → 0 < d → u ≤ 255 * d → u / d ≤ 255
+costas_avg_bound_nat u d hd hu = grind
+
+-- ---------------------------------------------------------------------------
+-- 4. Exact Multiplicative Reciprocal Division (shift = 21) for Costas Sync
+-- ---------------------------------------------------------------------------
+
+pub costas_muldiv21_exact : (d u m : ℕ) →
+    0 < d → d ≤ 84 → u ≤ 255 * d →
+    m ≡ (2097152 + d - 1) / d →
+    (u * m) / 2097152 ≡ u / d
+costas_muldiv21_exact d u m hd1 hd84 hu hm =
+    let q : ℕ = u / d in
+    let r : ℕ = u % d in
+    let hq : q ≤ 255 = grind in
+    let hr : r < d = grind in
+    let hud : u ≡ q * d + r = grind in
+    let hdm_lo : 2097152 ≤ m * d = grind in
+    let hdm_hi : m * d ≤ 2097152 + d - 1 = grind in
+    let h1 : q * 2097152 ≤ q * (m * d) = nat_mul_le_r q 2097152 (m * d) hdm_lo in
+    let h2 : (q * d) * m ≤ u * m = nat_mul_le_l (q * d) u m (omega hud) in
+    let hprod_lo : q * 2097152 ≤ u * m = omega (h1, h2) in
+    -- Upper bound: d * (u * m) = u * (d * m) <= u * (2097152 + d - 1)
+    --   = (q * d + r) * 2097152 + u * (d - 1)
+    --   <= (q * d + (d - 1)) * 2097152 + (255 * d) * (d - 1)
+    --   < (q + 1) * d * 2097152  since 255 * d * (d - 1) <= 255 * 84 * 83 = 1777860 < 2097152
+    let h_um_d : u * (m * d) ≤ u * (2097152 + d - 1) = nat_mul_le_r u (m * d) (2097152 + d - 1) hdm_hi in
+    let h_ud_le : u * (d - 1) ≤ (255 * d) * (d - 1) = nat_mul_le_l u (255 * d) (d - 1) hu in
+    let h_dd_le : (255 * d) * (d - 1) ≤ (255 * 84) * 83 =
+        let a = nat_mul_le_l (255 * d) (255 * 84) (d - 1) omega in
+        let b = nat_mul_le_r (255 * 84) (d - 1) 83 omega in
+        omega (a, b) in
+    let h_du_eq : d * (u * m) ≡ u * (m * d) = grind in
+    let h_dist : u * (2097152 + d - 1) ≡ u * 2097152 + u * (d - 1) =
+        let hadd : 2097152 + d - 1 ≡ 2097152 + (d - 1) = omega in
+        ap (λ x. u * x) hadd ∙ nat_mul_add u 2097152 (d - 1) in
+    let h_u21 : u * 2097152 ≤ (q * d + d - 1) * 2097152 =
+        nat_mul_le_l u (q * d + d - 1) 2097152 (omega (hud, hr)) in
+    let h_rhs : (q * d + d - 1) * 2097152 + 2097152 ≡ d * ((q + 1) * 2097152) = grind in
+    let h_du_strict : d * (u * m) < d * ((q + 1) * 2097152) =
+        omega (h_du_eq, h_um_d, h_dist, h_u21, h_ud_le, h_dd_le, h_rhs) in
+    let hprod_hi : u * m < (q + 1) * 2097152 =
+        let cases : (u * m < (q + 1) * 2097152) ⊎ ((q + 1) * 2097152 ≤ u * m) = omega in
+        elim cases [
+          inl lt ↦ lt
+        | inr ge ↦
+            let hbad : d * ((q + 1) * 2097152) ≤ d * (u * m) = nat_mul_le_r d ((q + 1) * 2097152) (u * m) ge in
+            absurd (omega (h_du_strict, hbad))
+        ] in
+    nat_div_exact_bounds (u * m) 2097152 q omega hprod_lo hprod_hi
+
+-- ---------------------------------------------------------------------------
+-- 5. CRC-14 Shift-XOR Invariants
+-- ---------------------------------------------------------------------------
+
+pub crc14_poly_in_range : (10071 < 16384)
+crc14_poly_in_range = omega
+
+pub crc14_step_bounded : (rem poly : ℕ) → crc14_step rem poly < 16384
+crc14_step_bounded rem poly =
+    let h : bit_and (cond (eqb (bit_and rem 8192) 0) (rem * 2) (bit_xor (rem * 2) poly)) 16383 ≤ 16383 =
+        bit_and-le_right (cond (eqb (bit_and rem 8192) 0) (rem * 2) (bit_xor (rem * 2) poly)) 16383 in
+    omega
+
+pub crc14_mask_idempotent : (x : ℕ) → x < 16384 → bit_and x 16383 ≤ 16383
+crc14_mask_idempotent x hx = bit_and-le_right x 16383
+
+-- ---------------------------------------------------------------------------
+-- 6. LLR Tone Difference Exact Cancellation over Q
+-- ---------------------------------------------------------------------------
+
+pub llr_mag_diff_cancels_offset_q : (half off a b : ℚ) →
+    wf_mag_q half off a -ℚ wf_mag_q half off b ≡ (a -ℚ b) *ℚ half
+llr_mag_diff_cancels_offset_q half off a b = ring (reify atom) unfold alike in tt

@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT"
+
+echo "=== 1. Oracle SHA-256 integrity check ==="
+(cd dsp_flow/ft8_lib/oracle && sha256sum -c sha256sums.txt)
+
+echo "=== 2. Zero-escape proof check (prototypes/ft8_lib/) ==="
+if grep -rnE '(^|[^[:alnum:]_])(axiom|postulate|sorry|admit|unproved)([^[:alnum:]_]|$)|proved[[:space:]]*=[[:space:]]*False' prototypes/ft8_lib/; then
+  echo "FAIL: forbidden proof escape found" >&2
+  exit 1
+fi
+echo "OK: 0 forbidden tokens"
+
+echo "=== 3. Zero-unsafe check on pure-Rust dsp.rs & orig_snapshot intact ==="
+if grep -rn 'unsafe' dsp_flow/ft8_lib/gedk_app/src/dsp.rs; then
+  echo "FAIL: unsafe found in dsp.rs" >&2
+  exit 1
+fi
+test -f dsp_flow/ft8_lib/gedk_app/orig_snapshot/dsp.rs
+echo "OK: 0 unsafe in dsp.rs, orig_snapshot/dsp.rs present"
+
+echo "=== 4. Bazel proofs, tests (--nocache_test_results), & .so build ==="
+(cd prototypes && bazel test //ft8_lib/... --nocache_test_results && bazel build //ft8_lib:ft8_lib_bridge //ft8_lib:libft8_lib_rattle.so)
+
+echo "=== 5. objdump -d audit of libft8_lib_rattle.so hot kernels (0 ud2, real AVX2 %ymm) ==="
+SO="prototypes/bazel-bin/ft8_lib/libft8_lib_rattle.so"
+for sym in \
+  'ft8_lib_bridge::ft8_lib_rattle_ft8_sync_scores_row_opt' \
+  'ft8_lib_bridge::ft8_lib_rattle_ft4_sync_scores_row_opt' \
+  'ft8_lib_opt::bp_decode_opt' \
+  'ft8_lib_opt::bp_step_c_opt' \
+  'ft8_lib_opt::bp_step_d_opt' \
+  'ft8_lib_opt::normalize_log174_opt'
+do
+  dis="$(objdump -d -j .rattle.text --disassemble="$sym" "$SO")"
+  ud2="$(printf '%s\n' "$dis" | grep -c '\bud2\b' || true)"
+  ymm="$(printf '%s\n' "$dis" | grep -c '%ymm' || true)"
+  echo "  $sym: ud2=$ud2 ymm=$ymm"
+  if [ "$ud2" -ne 0 ]; then
+    echo "FAIL: found $ud2 ud2 traps in $sym" >&2
+    exit 1
+  fi
+  if [ "$ymm" -eq 0 ]; then
+    echo "FAIL: expected AVX2 %ymm instructions in $sym" >&2
+    exit 1
+  fi
+done
+
+echo "=== 6. Default zero-Rattle offline pure-Rust tests ==="
+(cd dsp_flow/ft8_lib/gedk_app && cargo test --offline --release)
+
+echo "=== 7. Rattle-enabled parity across all FT8_LIB_RATTLE modes ==="
+for mode in rust base opt all; do
+  echo "--- FT8_LIB_RATTLE=$mode ---"
+  (cd dsp_flow/ft8_lib/gedk_app && FT8_LIB_RATTLE="$mode" cargo test --offline --release --features rattle)
+done
+
+echo "=== ALL FT8_LIB CHECKS PASSED ==="

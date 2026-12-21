@@ -1,0 +1,32 @@
+load("@rattle//bazel:rules.bzl", "rattle_exports", "rattle_join", "rattle_library")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+
+rattle_library(
+    name = "ft8_lib_bridge",
+    deps = [
+        "@rattle//library/std",
+        "//ft8_lib/base:ft8_lib_base",
+        "//ft8_lib/opt:ft8_lib_opt",
+    ],
+)
+
+rattle_exports(
+    name = "exports",
+    crate = ":ft8_lib_bridge",
+)
+
+cc_binary(
+    name = "image",
+    linkshared = True,
+    linkopts = ["-fuse-ld=bfd"],
+    tags = ["manual"],
+    deps = [":exports"],
+)
+
+rattle_join(
+    name = "libft8_lib_rattle.so",
+    crate = ":ft8_lib_bridge",
+    image = ":image",
+    o3 = True,
+    whole_program = True,
+)

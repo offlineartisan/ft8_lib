@@ -1,0 +1,20 @@
+{
+  "slug": "ft8_lib",
+  "upstream_repo": "https://github.com/kgoba/ft8_lib",
+  "upstream_commit": "9fec6ca39886edbf96f4f5e71edc76da5074e871",
+  "license": "MIT",
+  "regime": "A+B",
+  "contract": "Exact bit-for-bit parity (0 differing bytes/bits, exact candidate scores/order, exact ldpc_errors and CRC-14) for ft8_encode, ft4_encode, ftx_compute_crc, bp_decode, ldpc_decode, ftx_find_candidates, and ftx_decode_candidate on real 20m HF FT8 waterfall (140 candidates, 50 decoded) and synthetic FT4 waterfall (20 candidates, 3 decoded).",
+  "compiler": "gcc (GCC) 16.2.1 20260810",
+  "flags": "-O2 -fno-fast-math -DHAVE_STPCPY -lm",
+  "upstream_tests": {
+    "test_ft8": "all standard & non-standard callsign/message tests passed (exit 0)"
+  },
+  "cases": {
+    "encode": {"count": 4, "ft8_tones": 79, "ft4_tones": 105},
+    "ldpc_direct": {"count": 4, "max_iters": 25, "bp_ok": [0, 0, 0, 13], "sp_ok": [0, 0, 0, 13]},
+    "ft8_wav": {"wav": "test/wav/20m_busy/test_01.wav", "blocks": 93, "bins": 449, "time_osr": 2, "freq_osr": 2, "cands": 140, "decoded": 50},
+    "ft4_syn": {"blocks": 120, "bins": 128, "time_osr": 2, "freq_osr": 2, "cands": 20, "decoded": 3}
+  },
+  "fixture_count": 17
+}

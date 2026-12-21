@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "ft8_lib_opt",
+    deps = [
+        "@rattle//library/std",
+        "//dsp_core",
+    ],
+)
+
+rattle_test(
+    name = "ft8_lib_opt_test",
+    crate = ":ft8_lib_opt",
+)

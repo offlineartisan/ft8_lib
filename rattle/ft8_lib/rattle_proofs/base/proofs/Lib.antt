@@ -1,0 +1,106 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Ft8Theorems
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_powers
+from Rattle.core.specs.Lemmas.Numbers.Integers.Signed use signed
+from Rattle.ft8_lib_base.crate.proofs.Ft8Theorems use nat_mul_le_l, nat_mul_le_r
+use Rattle.ft8_lib_base.crate.needs
+from RattleGenerated.Prelude use inl, inr, ◌≡◌, ◌⊎◌
+from native.List use get_elem?-eq-get_or
+from std.Path use refl
+
+pub ruleset default_tactic = (with_elements, with_powers, auto, signed)
+
+pub get_num_rows-returns {𝓁} : needs.get_num_rows-returns-goal {𝓁}
+get_num_rows-returns known =
+    let heq = get_elem?-eq-get_or known.args.num_rows.now 0 {n = known.args.m} omega in
+    let hle = known.requires.2 known.args.m known.requires.0 in
+    grind (heq, hle)
+
+pub get_nm_var-overflow_sub-result {𝓁} : needs.get_nm_var-overflow_sub-result-goal {𝓁}
+get_nm_var-overflow_sub-result known =
+    let heq = get_elem?-eq-get_or known.args.nm.now 0 {n = known.args.m * 7 + known.args.i} omega in
+    let hpair = known.requires.4 known.args.m known.args.i known.requires.0 known.requires.1 in
+    grind (heq, hpair)
+
+pub get_nm_var-returns {𝓁} : needs.get_nm_var-returns-goal {𝓁}
+get_nm_var-returns known =
+    let heq = get_elem?-eq-get_or known.args.nm.now 0 {n = known.args.m * 7 + known.args.i} omega in
+    let hpair = known.requires.4 known.args.m known.args.i known.requires.0 known.requires.1 in
+    grind (heq, hpair)
+
+pub get_mn_chk-overflow_sub-result {𝓁} : needs.get_mn_chk-overflow_sub-result-goal {𝓁}
+get_mn_chk-overflow_sub-result known =
+    let heq = get_elem?-eq-get_or known.args.mn.now 0 {n = known.args.k} omega in
+    let hpair = known.requires.2 known.args.k known.requires.0 in
+    grind (heq, hpair)
+
+pub get_mn_chk-returns {𝓁} : needs.get_mn_chk-returns-goal {𝓁}
+get_mn_chk-returns known =
+    let heq = get_elem?-eq-get_or known.args.mn.now 0 {n = known.args.k} omega in
+    let hpair = known.requires.2 known.args.k known.requires.0 in
+    grind (heq, hpair)
+
+pub wf_row_offset-overflow_mul-result {𝓁} : needs.wf_row_offset-overflow_mul-result-goal {𝓁}
+wf_row_offset-overflow_mul-result known =
+    let h1 : known.args.time_osr * known.args.freq_osr ≤ 256 =
+        let a = nat_mul_le_l known.args.time_osr 16 known.args.freq_osr omega in
+        let b = nat_mul_le_r 16 known.args.freq_osr 16 omega in
+        omega (a, b) in
+    let h2 : known.args.block_stride ≤ 256 * 4096 =
+        let a = nat_mul_le_l (known.args.time_osr * known.args.freq_osr) 256 known.args.num_bins h1 in
+        let b = nat_mul_le_r 256 known.args.num_bins 4096 omega in
+        omega (a, b) in
+    let h3 : known.args.b_u * known.args.block_stride ≤ 4096 * (256 * 4096) =
+        let a = nat_mul_le_l known.args.b_u 4096 known.args.block_stride omega in
+        let b = nat_mul_le_r 4096 known.args.block_stride (256 * 4096) h2 in
+        omega (a, b) in
+    omega (h3, known.wide_words.address_space)
+
+pub wf_row_offset-overflow_add-result {𝓁} : needs.wf_row_offset-overflow_add-result-goal {𝓁}
+wf_row_offset-overflow_add-result known =
+    let h1 : known.args.time_osr * known.args.freq_osr ≤ 256 =
+        let a = nat_mul_le_l known.args.time_osr 16 known.args.freq_osr omega in
+        let b = nat_mul_le_r 16 known.args.freq_osr 16 omega in
+        omega (a, b) in
+    let h2 : known.args.block_stride ≤ 256 * 4096 =
+        let a = nat_mul_le_l (known.args.time_osr * known.args.freq_osr) 256 known.args.num_bins h1 in
+        let b = nat_mul_le_r 256 known.args.num_bins 4096 omega in
+        omega (a, b) in
+    let h3 : (known.args.b_u + 1) * known.args.block_stride ≤ 4096 * (256 * 4096) =
+        let a = nat_mul_le_l (known.args.b_u + 1) 4096 known.args.block_stride omega in
+        let b = nat_mul_le_r 4096 known.args.block_stride (256 * 4096) h2 in
+        omega (a, b) in
+    let hsub_idx : known.args.time_sub * known.args.freq_osr + known.args.freq_sub + 1 ≤ known.args.time_osr * known.args.freq_osr =
+        let a = nat_mul_le_l (known.args.time_sub + 1) known.args.time_osr known.args.freq_osr omega in
+        omega a in
+    let hsub : known.args.sub_off + known.args.num_bins ≤ known.args.block_stride =
+        omega (nat_mul_le_l (known.args.time_sub * known.args.freq_osr + known.args.freq_sub + 1) (known.args.time_osr * known.args.freq_osr) known.args.num_bins hsub_idx) in
+    omega (h3, hsub, known.wide_words.address_space)
+
+pub wf_row_offset-returns {𝓁} : needs.wf_row_offset-returns-goal {𝓁}
+wf_row_offset-returns known =
+    let hsub_idx : known.args.time_sub * known.args.freq_osr + known.args.freq_sub + 1 ≤ known.args.time_osr * known.args.freq_osr =
+        let a = nat_mul_le_l (known.args.time_sub + 1) known.args.time_osr known.args.freq_osr omega in
+        omega a in
+    let hsub : known.args.sub_off + known.args.num_bins ≤ known.args.block_stride =
+        omega (nat_mul_le_l (known.args.time_sub * known.args.freq_osr + known.args.freq_sub + 1) (known.args.time_osr * known.args.freq_osr) known.args.num_bins hsub_idx) in
+    let hblk : (known.args.b_u + 1) * known.args.block_stride ≤ known.args.num_blocks * known.args.block_stride =
+        nat_mul_le_l (known.args.b_u + 1) known.args.num_blocks known.args.block_stride omega in
+    let hprev : (known.args.block_stride ≤ known.args.b_u * known.args.block_stride + known.args.sub_off) ⊎ (known.args.b_u ≡ 0) =
+        let c : (known.args.b_u ≡ 0) ⊎ (1 ≤ known.args.b_u) = omega in
+        elim c [
+          inl z ↦ inr z
+        | inr ge1 ↦ inl (omega (nat_mul_le_l 1 known.args.b_u known.args.block_stride ge1))
+        ] in
+    let hnext : (known.args.b_u * known.args.block_stride + known.args.sub_off + known.args.num_bins + known.args.block_stride ≤ known.args.num_blocks * known.args.block_stride) ⊎ (known.args.b_u + 1 ≡ known.args.num_blocks) =
+        let c : (known.args.b_u + 1 ≡ known.args.num_blocks) ⊎ (known.args.b_u + 2 ≤ known.args.num_blocks) = omega in
+        elim c [
+          inl eq ↦ inr eq
+        | inr le2 ↦
+            let h2 = nat_mul_le_l (known.args.b_u + 2) known.args.num_blocks known.args.block_stride le2 in
+            inl (omega (hsub, h2))
+        ] in
+    (refl, omega hsub, hblk, hprev, hnext)

@@ -1,0 +1,283 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.ft8_lib_opt.crate.given use
+    bp_decode_opt-given, bp_gather_c2d_opt-given, bp_gather_d2c_opt-given,
+    bp_step_c_opt-given, bp_step_d_opt-given, encode174_opt-given, ft4_encode_opt-given,
+    ft4_extract_norm_opt-given, ft4_sync_scores_row_opt-given, ft8_encode_opt-given,
+    ft8_extract_norm_opt-given, ft8_sync_scores_row_opt-given, ftx_compute_crc_opt-given,
+    ldpc_check_unrolled_opt-given, normalize_log174_opt-given
+from RattleGenerated.Prelude use pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌, ◌≡◌
+from native.List use get_or, length
+
+abbrev pub ftx_compute_crc_opt {𝓁} : ftx_compute_crc_opt-given {𝓁, _}
+ftx_compute_crc_opt = record {
+  loop-i = λ now. (now.i ≤ now.full_bytes);
+  loop-i-measure = λ now. now.full_bytes - now.i;
+  loop-b = λ now. (now.b ≤ now.rem_bits);
+  loop-b-measure = λ now. now.rem_bits - now.b;
+}
+
+abbrev pub encode174_opt {𝓁} : encode174_opt-given {𝓁, _}
+encode174_opt = record {
+  loop-j = λ now.
+      (now.j ≤ 12)
+      × (length now.codeword.old ≡ length now.args.codeword.old);
+  loop-j-measure = λ now. 12 - now.j;
+  loop-j-2 = λ now.
+      (now.j ≤ 22)
+      × (length now.codeword.old ≡ length now.args.codeword.old);
+  loop-j-2-measure = λ now. 22 - now.j;
+  loop-i = λ now.
+      (now.i ≤ 83)
+      × (length now.codeword.old ≡ length now.args.codeword.old)
+      × (now.col_idx ≡ 11 + (now.i + 3) / 8)
+      × (now.col_mask ≡ 128 / (2 ^ ((now.i + 3) % 8)));
+  loop-i-measure = λ now. 83 - now.i;
+}
+
+abbrev pub ft8_encode_opt {𝓁} : ft8_encode_opt-given {𝓁, _}
+ft8_encode_opt = record {
+  loop-p = λ now. (now.p ≤ 10) × (length now.a91 ≡ 12);
+  loop-p-measure = λ now. 10 - now.p;
+  loop-i_tone = λ now.
+      (now.i_tone ≤ 79)
+      × (length now.tones.old ≡ length now.args.tones.old)
+      × (now.bit_pos ≤ now.i_tone * 3)
+      × (now.i_tone ≤ 7 → now.bit_pos ≡ 0)
+      × (7 ≤ now.i_tone → now.i_tone ≤ 36 → now.bit_pos ≡ (now.i_tone - 7) * 3)
+      × (36 ≤ now.i_tone → now.i_tone ≤ 43 → now.bit_pos ≡ 87)
+      × (43 ≤ now.i_tone → now.i_tone ≤ 72 → now.bit_pos ≡ 87 + (now.i_tone - 43) * 3)
+      × (72 ≤ now.i_tone → now.bit_pos ≡ 174);
+  loop-i_tone-measure = λ now. 79 - now.i_tone;
+}
+
+abbrev pub ft4_encode_opt {𝓁} : ft4_encode_opt-given {𝓁, _}
+ft4_encode_opt = record {
+  loop-i_tone = λ now.
+      (now.i_tone ≤ 105)
+      × (length now.tones.old ≡ length now.args.tones.old)
+      × (now.i_tone ≤ 5 → now.bit_pos ≡ 0)
+      × (5 ≤ now.i_tone → now.i_tone ≤ 34 → now.bit_pos ≡ (now.i_tone - 5) * 2)
+      × (34 ≤ now.i_tone → now.i_tone ≤ 38 → now.bit_pos ≡ 58)
+      × (38 ≤ now.i_tone → now.i_tone ≤ 67 → now.bit_pos ≡ 58 + (now.i_tone - 38) * 2)
+      × (67 ≤ now.i_tone → now.i_tone ≤ 71 → now.bit_pos ≡ 116)
+      × (71 ≤ now.i_tone → now.i_tone ≤ 100 → now.bit_pos ≡ 116 + (now.i_tone - 71) * 2)
+      × (100 ≤ now.i_tone → now.bit_pos ≡ 174);
+  loop-i_tone-measure = λ now. 105 - now.i_tone;
+}
+
+abbrev pub ft8_sync_scores_row_opt {𝓁} : ft8_sync_scores_row_opt-given {𝓁, _}
+ft8_sync_scores_row_opt = record {
+  loop-m = λ now.
+      (now.m ≤ 3)
+      × (now.nt ≤ now.m * 7)
+      × (pos 0 ≤ℤ now.num_average)
+      × (now.num_average ≤ℤ pos (now.m * 28))
+      × (length now.tap_c ≡ 21)
+      × (length now.tap_l ≡ 21)
+      × (length now.tap_r ≡ 21)
+      × (length now.tap_p ≡ 21)
+      × (length now.tap_n ≡ 21)
+      × ((i : ℕ) → i < now.nt → get_or now.tap_c i 0 ≤ now.lim)
+      × ((i : ℕ) → i < now.nt → get_or now.tap_l i 0 ≤ now.lim)
+      × ((i : ℕ) → i < now.nt → get_or now.tap_r i 0 ≤ now.lim)
+      × ((i : ℕ) → i < now.nt → get_or now.tap_p i 0 ≤ now.lim)
+      × ((i : ℕ) → i < now.nt → get_or now.tap_n i 0 ≤ now.lim);
+  loop-m-measure = λ now. 3 - now.m;
+  loop-k = λ now.
+      (now.k ≤ 7)
+      × (now.nt ≤ now.m * 7 + now.k)
+      × (pos 0 ≤ℤ now.num_average)
+      × (now.num_average ≤ℤ pos (now.m * 28 + now.k * 4))
+      × (length now.tap_c ≡ 21)
+      × (length now.tap_l ≡ 21)
+      × (length now.tap_r ≡ 21)
+      × (length now.tap_p ≡ 21)
+      × (length now.tap_n ≡ 21)
+      × ((i : ℕ) → i < now.nt → get_or now.tap_c i 0 ≤ now.lim)
+      × ((i : ℕ) → i < now.nt → get_or now.tap_l i 0 ≤ now.lim)
+      × ((i : ℕ) → i < now.nt → get_or now.tap_r i 0 ≤ now.lim)
+      × ((i : ℕ) → i < now.nt → get_or now.tap_p i 0 ≤ now.lim)
+      × ((i : ℕ) → i < now.nt → get_or now.tap_n i 0 ≤ now.lim);
+  loop-k-measure = λ now. 7 - now.k;
+  loop-fz = λ now.
+      (now.fz ≤ now.num_f)
+      × (length now.scores.old ≡ length now.args.scores.old);
+  loop-fz-measure = λ now. now.num_f - now.fz;
+  loop-fz-then-num_average-le0 = λ now.
+      (now.fz ≤ now.num_f)
+      × (length now.scores.old ≡ length now.args.scores.old);
+  loop-fz-then-num_average-le0-measure = λ now. now.num_f - now.fz;
+  loop-f = λ now.
+      (now.f ≤ now.num_f)
+      × (length now.scores.old ≡ length now.args.scores.old);
+  loop-f-measure = λ now. now.num_f - now.f;
+  loop-t = λ now. (now.t ≤ now.nt);
+  loop-t-measure = λ now. now.nt - now.t;
+  loop-f-2 = λ now.
+      (now.f ≤ now.num_f)
+      × (length now.scores.old ≡ length now.args.scores.old);
+  loop-f-2-measure = λ now. now.num_f - now.f;
+  loop-t-2 = λ now. (now.t ≤ now.nt);
+  loop-t-2-measure = λ now. now.nt - now.t;
+}
+
+abbrev pub ft4_sync_scores_row_opt {𝓁} : ft4_sync_scores_row_opt-given {𝓁, _}
+ft4_sync_scores_row_opt = record {
+  loop-m = λ now.
+      (now.m ≤ 4)
+      × (now.nt ≤ now.m * 4)
+      × (pos 0 ≤ℤ now.num_average)
+      × (now.num_average ≤ℤ pos (now.m * 16))
+      × (length now.tap_c ≡ 16)
+      × (length now.tap_l ≡ 16)
+      × (length now.tap_r ≡ 16)
+      × (length now.tap_p ≡ 16)
+      × (length now.tap_n ≡ 16)
+      × ((i : ℕ) → i < now.nt → get_or now.tap_c i 0 ≤ now.lim)
+      × ((i : ℕ) → i < now.nt → get_or now.tap_l i 0 ≤ now.lim)
+      × ((i : ℕ) → i < now.nt → get_or now.tap_r i 0 ≤ now.lim)
+      × ((i : ℕ) → i < now.nt → get_or now.tap_p i 0 ≤ now.lim)
+      × ((i : ℕ) → i < now.nt → get_or now.tap_n i 0 ≤ now.lim);
+  loop-m-measure = λ now. 4 - now.m;
+  loop-k = λ now.
+      (now.k ≤ 4)
+      × (now.nt ≤ now.m * 4 + now.k)
+      × (pos 0 ≤ℤ now.num_average)
+      × (now.num_average ≤ℤ pos (now.m * 16 + now.k * 4))
+      × (length now.tap_c ≡ 16)
+      × (length now.tap_l ≡ 16)
+      × (length now.tap_r ≡ 16)
+      × (length now.tap_p ≡ 16)
+      × (length now.tap_n ≡ 16)
+      × ((i : ℕ) → i < now.nt → get_or now.tap_c i 0 ≤ now.lim)
+      × ((i : ℕ) → i < now.nt → get_or now.tap_l i 0 ≤ now.lim)
+      × ((i : ℕ) → i < now.nt → get_or now.tap_r i 0 ≤ now.lim)
+      × ((i : ℕ) → i < now.nt → get_or now.tap_p i 0 ≤ now.lim)
+      × ((i : ℕ) → i < now.nt → get_or now.tap_n i 0 ≤ now.lim);
+  loop-k-measure = λ now. 4 - now.k;
+  loop-fz = λ now.
+      (now.fz ≤ now.num_f)
+      × (length now.scores.old ≡ length now.args.scores.old);
+  loop-fz-measure = λ now. now.num_f - now.fz;
+  loop-fz-then-num_average-le0 = λ now.
+      (now.fz ≤ now.num_f)
+      × (length now.scores.old ≡ length now.args.scores.old);
+  loop-fz-then-num_average-le0-measure = λ now. now.num_f - now.fz;
+  loop-f = λ now.
+      (now.f ≤ now.num_f)
+      × (length now.scores.old ≡ length now.args.scores.old);
+  loop-f-measure = λ now. now.num_f - now.f;
+  loop-t = λ now. (now.t ≤ now.nt);
+  loop-t-measure = λ now. now.nt - now.t;
+  loop-f-2 = λ now.
+      (now.f ≤ now.num_f)
+      × (length now.scores.old ≡ length now.args.scores.old);
+  loop-f-2-measure = λ now. now.num_f - now.f;
+  loop-t-2 = λ now. (now.t ≤ now.nt);
+  loop-t-2-measure = λ now. now.nt - now.t;
+}
+
+abbrev pub bp_step_c_opt {𝓁} : bp_step_c_opt-given {𝓁, _}
+bp_step_c_opt = record {
+  loop-vg = λ now.
+      (now.vg ≤ 22)
+      × (length now.tmp_c.old ≡ length now.args.tmp_c.old);
+  loop-vg-measure = λ now. 22 - now.vg;
+}
+
+abbrev pub bp_gather_c2d_opt {𝓁} : bp_gather_c2d_opt-given {𝓁, _}
+bp_gather_c2d_opt = record {
+  loop-k = λ now.
+      (now.k ≤ 616)
+      × (length now.toc_soa.old ≡ length now.args.toc_soa.old);
+  loop-k-measure = λ now. 616 - now.k;
+}
+
+abbrev pub bp_step_d_opt {𝓁} : bp_step_d_opt-given {𝓁, _}
+bp_step_d_opt = record {
+  loop-cg = λ now.
+      (now.cg ≤ 11)
+      × (length now.tmp_v.old ≡ length now.args.tmp_v.old);
+  loop-cg-measure = λ now. 11 - now.cg;
+}
+
+abbrev pub bp_gather_d2c_opt {𝓁} : bp_gather_d2c_opt-given {𝓁, _}
+bp_gather_d2c_opt = record {
+  loop-v = λ now.
+      (now.v ≤ 528)
+      × (length now.tov_soa.old ≡ length now.args.tov_soa.old);
+  loop-v-measure = λ now. 528 - now.v;
+}
+
+abbrev pub ldpc_check_unrolled_opt {𝓁} : ldpc_check_unrolled_opt-given {𝓁, _}
+ldpc_check_unrolled_opt = record {
+  loop-m = λ now.
+      (now.m ≤ 83)
+      × (pos 0 ≤ℤ now.errors)
+      × (now.errors ≤ℤ pos now.m);
+  loop-m-measure = λ now. 83 - now.m;
+}
+
+abbrev pub bp_decode_opt {𝓁} : bp_decode_opt-given {𝓁, _}
+bp_decode_opt = record {
+  loop-cwi = λ now.
+      (now.cwi ≤ 174)
+      × (length now.cw_pad.old ≡ length now.args.cw_pad.old);
+  loop-cwi-measure = λ now. 174 - now.cwi;
+  loop-cwi-2 = λ now.
+      (now.cwi ≤ 174)
+      × (length now.cw_pad.old ≡ length now.args.cw_pad.old);
+  loop-cwi-2-measure = λ now. 174 - now.cwi;
+  loop-z1 = λ now.
+      (now.z1 ≤ 528)
+      × (length now.tov_soa.old ≡ length now.args.tov_soa.old);
+  loop-z1-measure = λ now. 528 - now.z1;
+  loop-iter = λ now.
+      (now.iter ≤ now.max_it)
+      × (pos 0 ≤ℤ now.min_errors)
+      × (now.min_errors ≤ℤ pos 83)
+      × (length now.cw_pad.old ≡ length now.args.cw_pad.old)
+      × (length now.tov_soa.old ≡ length now.args.tov_soa.old)
+      × (length now.toc_soa.old ≡ length now.args.toc_soa.old)
+      × (length now.tmp_c.old ≡ length now.args.tmp_c.old)
+      × (length now.tmp_v.old ≡ length now.args.tmp_v.old)
+      × (length now.plain_pad.old ≡ length now.args.plain_pad.old);
+  loop-iter-measure = λ now. now.max_it - now.iter;
+  loop-g = λ now.
+      (now.g ≤ 22)
+      × (length now.plain_pad.old ≡ length now.args.plain_pad.old);
+  loop-g-measure = λ now. 22 - now.g;
+}
+
+abbrev pub normalize_log174_opt {𝓁} : normalize_log174_opt-given {𝓁, _}
+normalize_log174_opt = record {
+  loop-i = λ now. (now.i ≤ 174);
+  loop-i-measure = λ now. 174 - now.i;
+  loop-k = λ now.
+      (now.k ≤ 174)
+      × (length now.log174.old ≡ length now.args.log174.old);
+  loop-k-measure = λ now. 174 - now.k;
+  loop-k-2 = λ now.
+      (now.k ≤ 174)
+      × (length now.log174.old ≡ length now.args.log174.old);
+  loop-k-2-measure = λ now. 174 - now.k;
+}
+
+abbrev pub ft8_extract_norm_opt {𝓁} : ft8_extract_norm_opt-given {𝓁, _}
+ft8_extract_norm_opt = record {
+  loop-k = λ now.
+      (now.k ≤ 58)
+      × (length now.log174.old ≡ length now.args.log174.old);
+  loop-k-measure = λ now. 58 - now.k;
+}
+
+abbrev pub ft4_extract_norm_opt {𝓁} : ft4_extract_norm_opt-given {𝓁, _}
+ft4_extract_norm_opt = record {
+  loop-k = λ now.
+      (now.k ≤ 87)
+      × (length now.log174.old ≡ length now.args.log174.old);
+  loop-k-measure = λ now. 87 - now.k;
+}

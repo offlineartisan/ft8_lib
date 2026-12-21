@@ -1,0 +1,1367 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Roofline-optimized proved `#![total]` AVX2 SIMD kernels for `ft8_lib` (Regime A + B exact parity).
+//!
+//! Optimizations over `ft8_lib_base`:
+//! 1. `ft8_sync_scores_row_opt` / `ft4_sync_scores_row_opt`:
+//!    - Hoists Costas tap table & `num_average` out of the `freq_offset` loop.
+//!    - Branchless 4-neighbor `i16x16` AVX2 accumulator (`((4*c - l') - r') - (p' + n')`).
+//!    - Exact signed 8-wide `i32x8` multiplicative reciprocal division (`shift = 21`, 0 hardware `idiv`).
+//! 2. `bp_decode_opt`:
+//!    - SoA `tov_soa` (`3 × 176`), SoA `toc_soa` (`11 × 7 × 8`, degree-6 padded with `1.0f32`).
+//!    - Isolated `#[inline(never)]` AVX2 `f32x8` passes (`bp_step_c_opt`, `bp_step_d_opt`) with
+//!      contiguous `vmovups` stores + unrolled 8-way L1 gathers (zero `to_array()` store-forwarding stalls).
+//!    - 22 × `f32x8` hard decision with deferred vector reduction, 83 × unrolled 7-way XOR syndrome check.
+//!    - Exact left-to-right prefix-reused check-node products + `-2.0 * fast_atanh_f32x8` AVX2.
+//! 3. `ft8_extract_norm_opt` / `ft4_extract_norm_opt`:
+//!    - Shared-pair integer `u8` max4/max2 with exact offset cancellation + `f32x8` normalization scaling.
+//! 4. `ft8_decode_candidate_opt`:
+//!    - Single-call fused LLR extraction + normalization + BP decoding.
+//! 5. `ft8_encode_opt` / `ft4_encode_opt`:
+//!    - 256-entry byte-wise CRC-14 LUT + 64-bit word-parallel `parity64` LDPC(174,91) generator + tone packing.
+
+use core::simd::prelude::*;
+use dsp_core::{add32, div32, mul32, sub32};
+
+ghost { from native.List use get_or };
+
+const FT8_CRC_POLYNOMIAL: u16 = 0x2757;
+
+#[inline(always)]
+fn ft8_costas_tone(k: usize) -> usize
+    requires { k < 7 }
+    ensures { result < 7 }
+{
+    if k == 0 { 3 }
+    else if k == 1 { 1 }
+    else if k == 2 { 4 }
+    else if k == 3 { 0 }
+    else if k == 4 { 6 }
+    else if k == 5 { 5 }
+    else { 2 }
+}
+
+#[inline(always)]
+fn ft4_costas_tone(m: usize, k: usize) -> usize
+    requires { (m < 4) × (k < 4) }
+    ensures { result < 4 }
+{
+    if m == 0 {
+        if k == 0 { 0 } else if k == 1 { 1 } else if k == 2 { 3 } else { 2 }
+    } else if m == 1 {
+        if k == 0 { 1 } else if k == 1 { 0 } else if k == 2 { 2 } else { 3 }
+    } else if m == 2 {
+        if k == 0 { 2 } else if k == 1 { 3 } else if k == 2 { 1 } else { 0 }
+    } else {
+        if k == 0 { 3 } else if k == 1 { 2 } else if k == 2 { 0 } else { 1 }
+    }
+}
+
+#[inline(always)]
+fn ft8_gray_tone(bits3: u8) -> u8 {
+    let b = bits3 & 7;
+    if b == 0 { 0 }
+    else if b == 1 { 1 }
+    else if b == 2 { 3 }
+    else if b == 3 { 2 }
+    else if b == 4 { 5 }
+    else if b == 5 { 6 }
+    else if b == 6 { 4 }
+    else { 7 }
+}
+
+#[inline(always)]
+fn ft4_gray_tone(bits2: u8) -> u8 {
+    let b = bits2 & 3;
+    if b == 0 { 0 }
+    else if b == 1 { 1 }
+    else if b == 2 { 3 }
+    else { 2 }
+}
+
+#[inline(always)]
+fn parity64(x: u64) -> u8 {
+    let a = x ^ (x >> 32);
+    let b = a ^ (a >> 16);
+    let c = b ^ (b >> 8);
+    let d = c ^ (c >> 4);
+    let e = d ^ (d >> 2);
+    let f = e ^ (e >> 1);
+    (f & 1) as u8
+}
+
+#[inline(always)]
+fn pack_u64_le(bytes: &[u8], off: usize) -> u64
+    requires { off + 8 ≤ length bytes.now }
+{
+    (bytes[off] as u64)
+        | ((bytes[off + 1] as u64) << 8)
+        | ((bytes[off + 2] as u64) << 16)
+        | ((bytes[off + 3] as u64) << 24)
+        | ((bytes[off + 4] as u64) << 32)
+        | ((bytes[off + 5] as u64) << 40)
+        | ((bytes[off + 6] as u64) << 48)
+        | ((bytes[off + 7] as u64) << 56)
+}
+
+#[inline(always)]
+fn pack_u32_le(bytes: &[u8], off: usize) -> u32
+    requires { off + 4 ≤ length bytes.now }
+{
+    (bytes[off] as u32)
+        | ((bytes[off + 1] as u32) << 8)
+        | ((bytes[off + 2] as u32) << 16)
+        | ((bytes[off + 3] as u32) << 24)
+}
+
+/// Byte-wise LUT CRC-14 (`0` diff).
+pub fn ftx_compute_crc_opt(message: &[u8], crc14_lut: &[u16], num_bits: usize) -> u16
+    requires {
+        (num_bits ≤ 1024)
+        × ((num_bits + 7) / 8 ≤ length message.now)
+        × (256 ≤ length crc14_lut.now)
+    }
+    ensures { result < 16384 }
+{
+    let full_bytes: usize = num_bits / 8;
+    let rem_bits: usize = num_bits % 8;
+    let mut rem: u16 = 0;
+    let mut i: usize = 0;
+    while i < full_bytes {
+        let idx_u8: u8 = (((rem >> 6) & 255) as u8) ^ message[i];
+        let idx: usize = idx_u8 as usize;
+        rem = ((rem << 8) ^ crc14_lut[idx]) & 16383;
+        i += 1;
+    }
+    if rem_bits > 0 {
+        rem = rem ^ ((message[full_bytes] as u16) << 6);
+        let mut b: usize = 0;
+        while b < rem_bits {
+            if (rem & 8192) != 0 {
+                rem = (rem << 1) ^ FT8_CRC_POLYNOMIAL;
+            } else {
+                rem = rem << 1;
+            }
+            b += 1;
+        }
+    }
+    rem & 16383
+}
+
+/// Word-parallel `parity64` LDPC(174,91) encoder (`0` diff).
+pub fn encode174_opt(
+    message: &[u8],
+    gen_lo: &[u64],
+    gen_hi: &[u32],
+    codeword: &mut [u8],
+)
+    requires {
+        (12 ≤ length message.now)
+        × (83 ≤ length gen_lo.now)
+        × (83 ≤ length gen_hi.now)
+        × (22 ≤ length codeword.old)
+    }
+    ensures { length codeword.new ≡ length codeword.old }
+{
+    let mut j: usize = 0;
+    while j < 12 {
+        codeword[j] = message[j];
+        j += 1;
+    }
+    while j < 22 {
+        codeword[j] = 0;
+        j += 1;
+    }
+
+    let m_lo: u64 = pack_u64_le(message, 0);
+    let m_hi: u32 = pack_u32_le(message, 8);
+    let mut col_mask: u8 = 0x10;
+    let mut col_idx: usize = 11;
+    let mut i: usize = 0;
+    while i < 83 {
+        let w: u64 = (m_lo & gen_lo[i]) ^ ((m_hi & gen_hi[i]) as u64);
+        if parity64(w) != 0 {
+            codeword[col_idx] = codeword[col_idx] | col_mask;
+        }
+        col_mask = col_mask >> 1;
+        if col_mask == 0 {
+            col_mask = 0x80;
+            col_idx += 1;
+        }
+        i += 1;
+    }
+}
+
+/// Fused FT8 encoder (CRC-14 LUT + `parity64` LDPC(174,91) + Costas/Gray framing, `0` diff).
+pub fn ft8_encode_opt(
+    payload: &[u8],
+    crc14_lut: &[u16],
+    gen_lo: &[u64],
+    gen_hi: &[u32],
+    tones: &mut [u8],
+)
+    requires {
+        (10 ≤ length payload.now)
+        × (256 ≤ length crc14_lut.now)
+        × (83 ≤ length gen_lo.now)
+        × (83 ≤ length gen_hi.now)
+        × (79 ≤ length tones.old)
+    }
+    ensures { length tones.new ≡ length tones.old }
+{
+    let mut a91: [u8; 12] = [0; 12];
+    let mut p: usize = 0;
+    while p < 10 {
+        a91[p] = payload[p];
+        p += 1;
+    }
+    a91[9] = a91[9] & 0xF8;
+    a91[10] = 0;
+    let checksum = ftx_compute_crc_opt(&a91, crc14_lut, 82);
+    a91[9] = a91[9] | ((checksum >> 11) as u8);
+    a91[10] = ((checksum >> 3) & 255) as u8;
+    a91[11] = ((checksum << 5) & 255) as u8;
+
+    let mut cw: [u8; 22] = [0; 22];
+    encode174_opt(&a91, gen_lo, gen_hi, &mut cw);
+
+    let mut i_tone: usize = 0;
+    let mut bit_pos: usize = 0;
+    while i_tone < 79 {
+        if i_tone < 7 {
+            tones[i_tone] = ft8_costas_tone(i_tone) as u8;
+        } else if i_tone >= 36 && i_tone < 43 {
+            tones[i_tone] = ft8_costas_tone(i_tone - 36) as u8;
+        } else if i_tone >= 72 {
+            tones[i_tone] = ft8_costas_tone(i_tone - 72) as u8;
+        } else {
+            let b0 = (cw[bit_pos / 8] >> (7 - (bit_pos % 8))) & 1;
+            let p1 = bit_pos + 1;
+            let b1 = (cw[p1 / 8] >> (7 - (p1 % 8))) & 1;
+            let p2 = bit_pos + 2;
+            let b2 = (cw[p2 / 8] >> (7 - (p2 % 8))) & 1;
+            tones[i_tone] = ft8_gray_tone((b0 << 2) | (b1 << 1) | b2);
+            bit_pos += 3;
+        }
+        i_tone += 1;
+    }
+}
+
+/// Fused FT4 encoder (XOR + CRC-14 LUT + `parity64` LDPC(174,91) + Costas/Gray framing, `0` diff).
+pub fn ft4_encode_opt(
+    payload: &[u8],
+    crc14_lut: &[u16],
+    gen_lo: &[u64],
+    gen_hi: &[u32],
+    tones: &mut [u8],
+)
+    requires {
+        (10 ≤ length payload.now)
+        × (256 ≤ length crc14_lut.now)
+        × (83 ≤ length gen_lo.now)
+        × (83 ≤ length gen_hi.now)
+        × (105 ≤ length tones.old)
+    }
+    ensures { length tones.new ≡ length tones.old }
+{
+    let mut a91: [u8; 12] = [0; 12];
+    a91[0] = payload[0] ^ 0x4A;
+    a91[1] = payload[1] ^ 0x5E;
+    a91[2] = payload[2] ^ 0x89;
+    a91[3] = payload[3] ^ 0xB4;
+    a91[4] = payload[4] ^ 0xB0;
+    a91[5] = payload[5] ^ 0x8A;
+    a91[6] = payload[6] ^ 0x79;
+    a91[7] = payload[7] ^ 0x55;
+    a91[8] = payload[8] ^ 0xBE;
+    a91[9] = (payload[9] ^ 0x28) & 0xF8;
+    a91[10] = 0;
+    let checksum = ftx_compute_crc_opt(&a91, crc14_lut, 82);
+    a91[9] = a91[9] | ((checksum >> 11) as u8);
+    a91[10] = ((checksum >> 3) & 255) as u8;
+    a91[11] = ((checksum << 5) & 255) as u8;
+
+    let mut cw: [u8; 22] = [0; 22];
+    encode174_opt(&a91, gen_lo, gen_hi, &mut cw);
+
+    let mut i_tone: usize = 0;
+    let mut bit_pos: usize = 0;
+    while i_tone < 105 {
+        if i_tone == 0 || i_tone == 104 {
+            tones[i_tone] = 0;
+        } else if i_tone < 5 {
+            tones[i_tone] = ft4_costas_tone(0, i_tone - 1) as u8;
+        } else if i_tone >= 34 && i_tone < 38 {
+            tones[i_tone] = ft4_costas_tone(1, i_tone - 34) as u8;
+        } else if i_tone >= 67 && i_tone < 71 {
+            tones[i_tone] = ft4_costas_tone(2, i_tone - 67) as u8;
+        } else if i_tone >= 100 && i_tone < 104 {
+            tones[i_tone] = ft4_costas_tone(3, i_tone - 100) as u8;
+        } else {
+            let b0 = (cw[bit_pos / 8] >> (7 - (bit_pos % 8))) & 1;
+            let p1 = bit_pos + 1;
+            let b1 = (cw[p1 / 8] >> (7 - (p1 % 8))) & 1;
+            tones[i_tone] = ft4_gray_tone((b0 << 1) | b1);
+            bit_pos += 2;
+        }
+        i_tone += 1;
+    }
+}
+
+#[inline(always)]
+fn wf_row_offset(
+    b_u: usize,
+    num_blocks: usize,
+    num_bins: usize,
+    time_osr: usize,
+    freq_osr: usize,
+    time_sub: usize,
+    freq_sub: usize,
+    block_stride: usize,
+    sub_off: usize,
+) -> usize
+    requires {
+        (b_u < num_blocks)
+        × (num_blocks < 4096)
+        × (0 < num_bins)
+        × (num_bins < 4096)
+        × (0 < time_osr)
+        × (time_osr ≤ 16)
+        × (0 < freq_osr)
+        × (freq_osr ≤ 16)
+        × (time_sub < time_osr)
+        × (freq_sub < freq_osr)
+        × (block_stride ≡ time_osr * freq_osr * num_bins)
+        × (sub_off ≡ (time_sub * freq_osr + freq_sub) * num_bins)
+    }
+    ensures {
+        (result ≡ b_u * block_stride + sub_off)
+        × (result + num_bins ≤ (b_u + 1) * block_stride)
+        × ((b_u + 1) * block_stride ≤ num_blocks * block_stride)
+        × (block_stride ≤ result ⊎ b_u ≡ 0)
+        × (result + num_bins + block_stride ≤ num_blocks * block_stride ⊎ b_u + 1 ≡ num_blocks)
+    }
+{
+    b_u * block_stride + sub_off
+}
+
+#[inline(always)]
+fn compute_mag_lim(
+    mag_len: usize,
+    num_blocks: usize,
+    num_bins: usize,
+    time_osr: usize,
+    freq_osr: usize,
+    num_f: usize,
+) -> usize
+    requires {
+        (0 < num_blocks)
+        × (0 < time_osr)
+        × (0 < freq_osr)
+        × (num_f ≤ num_bins)
+        × (num_blocks * (time_osr * freq_osr * num_bins) ≤ mag_len)
+    }
+    ensures { (result ≡ mag_len - num_f) × (result + num_f ≤ mag_len) }
+{
+    mag_len - num_f
+}
+
+#[inline(always)]
+fn push_tap(arr: &mut [usize], idx: usize, val: usize, lim: usize)
+    requires {
+        (idx < length arr.old)
+        × (val ≤ lim)
+        × ((i : ℕ) → i < idx → get_or arr.old i 0 ≤ lim)
+    }
+    ensures {
+        (length arr.new ≡ length arr.old)
+        × ((i : ℕ) → i < idx + 1 → get_or arr.new i 0 ≤ lim)
+    }
+{
+    arr[idx] = val;
+}
+
+#[inline(always)]
+fn get_tap(arr: &[usize], idx: usize, nt: usize, lim: usize) -> usize
+    requires {
+        (idx < nt)
+        × (nt ≤ length arr.now)
+        × ((i : ℕ) → i < nt → get_or arr.now i 0 ≤ lim)
+    }
+    ensures { result ≤ lim }
+{
+    arr[idx]
+}
+
+#[inline(always)]
+fn get_u8_bound(tbl: &[u8], idx: usize, bound: usize) -> usize
+    requires {
+        (idx < length tbl.now)
+        × ((i : ℕ) → i < length tbl.now → get_or tbl.now i 0 < bound)
+    }
+    ensures { result < bound }
+{
+    tbl[idx] as usize
+}
+
+#[inline(always)]
+fn get_u16_bound(tbl: &[u16], idx: usize, bound: usize) -> usize
+    requires {
+        (idx < length tbl.now)
+        × ((i : ℕ) → i < length tbl.now → get_or tbl.now i 0 < bound)
+    }
+    ensures { result < bound }
+{
+    tbl[idx] as usize
+}
+
+#[inline(always)]
+fn div_mul21_i32x8(sv: i32x8, vm: i32x8, vzero: i32x8, v21: i32x8) -> i16x8 {
+    let neg_m = sv.simd_lt(vzero);
+    let abs_s = neg_m.select(vzero - sv, sv);
+    let q = (abs_s * vm) >> v21;
+    neg_m.select(vzero - q, q).cast::<i16>()
+}
+
+#[inline(always)]
+fn div_mul21_scalar(s: i32, mul_rec: i32) -> i16 {
+    if s < 0 {
+        let abs_s = 0i32.wrapping_sub(s);
+        let q = abs_s.wrapping_mul(mul_rec) >> 21;
+        (0i32.wrapping_sub(q)) as i16
+    } else {
+        let q = s.wrapping_mul(mul_rec) >> 21;
+        q as i16
+    }
+}
+
+/// Optimized 16-wide `i16x16` + 8-wide `i32x8` AVX2 FT8 Costas sync row scorer (`0` diff).
+pub fn ft8_sync_scores_row_opt(
+    mag: &[u8],
+    num_blocks: usize,
+    num_bins: usize,
+    time_osr: usize,
+    freq_osr: usize,
+    time_sub: usize,
+    freq_sub: usize,
+    time_offset: i32,
+    scores: &mut [i16],
+) -> usize
+    requires {
+        (0 < num_blocks)
+        × (num_blocks < 4096)
+        × (8 ≤ num_bins)
+        × (num_bins < 4096)
+        × (0 < time_osr)
+        × (time_osr ≤ 16)
+        × (0 < freq_osr)
+        × (freq_osr ≤ 16)
+        × (time_sub < time_osr)
+        × (freq_sub < freq_osr)
+        × ((pos 0 -ℤ pos 100) ≤ℤ time_offset)
+        × (time_offset ≤ℤ pos 100)
+        × (num_blocks * (time_osr * freq_osr * num_bins) ≤ length mag.now)
+        × (num_bins - 7 ≤ length scores.old)
+    }
+    ensures {
+        (length scores.new ≡ length scores.old)
+        × (result ≡ num_bins - 7)
+    }
+{
+    let num_f: usize = num_bins - 7;
+    let block_stride: usize = time_osr * freq_osr * num_bins;
+    let sub_off: usize = (time_sub * freq_osr + freq_sub) * num_bins;
+    let lim: usize = compute_mag_lim(mag.len(), num_blocks, num_bins, time_osr, freq_osr, num_f);
+
+    let mut tap_c: [usize; 21] = [0; 21];
+    let mut tap_l: [usize; 21] = [0; 21];
+    let mut tap_r: [usize; 21] = [0; 21];
+    let mut tap_p: [usize; 21] = [0; 21];
+    let mut tap_n: [usize; 21] = [0; 21];
+    let mut nt: usize = 0;
+    let mut num_average: i32 = 0;
+
+    let mut m: usize = 0;
+    while m < 3 {
+        let mut k: usize = 0;
+        while k < 7 {
+            let block_i: i32 = (36 * m + k) as i32;
+            let block_abs: i32 = time_offset + block_i;
+            if block_abs >= 0 {
+                let b_u: usize = block_abs as usize;
+                if b_u >= num_blocks {
+                    break;
+                }
+                let row_off: usize = wf_row_offset(
+                    b_u, num_blocks, num_bins, time_osr, freq_osr,
+                    time_sub, freq_sub, block_stride, sub_off,
+                );
+                let sm: usize = ft8_costas_tone(k);
+                let base: usize = row_off + sm;
+                let has_l: bool = sm > 0;
+                let has_r: bool = sm < 7;
+                let has_p: bool = k > 0 && b_u > 0;
+                let has_n: bool = k + 1 < 7 && b_u + 1 < num_blocks;
+
+                let off_l: usize = if has_l { base - 1 } else { base };
+                let off_r: usize = if has_r { base + 1 } else { base };
+                let off_p: usize = if has_p { base - block_stride } else { base };
+                let off_n: usize = if has_n { base + block_stride } else { base };
+
+                let dn: i32 = (if has_l { 1 } else { 0 })
+                    + (if has_r { 1 } else { 0 })
+                    + (if has_p { 1 } else { 0 })
+                    + (if has_n { 1 } else { 0 });
+                num_average += dn;
+
+                push_tap(&mut tap_c, nt, base, lim);
+                push_tap(&mut tap_l, nt, off_l, lim);
+                push_tap(&mut tap_r, nt, off_r, lim);
+                push_tap(&mut tap_p, nt, off_p, lim);
+                push_tap(&mut tap_n, nt, off_n, lim);
+                nt += 1;
+            }
+            k += 1;
+        }
+        m += 1;
+    }
+
+    if num_average <= 0 {
+        let vzero16 = i16x16::splat(0);
+        let mut fz: usize = 0;
+        while fz + 16 <= num_f {
+            unsafe { vzero16.copy_to_slice_unchecked(scores.split_at_mut(fz).1) };
+            fz += 16;
+        }
+        while fz < num_f {
+            scores[fz] = 0;
+            fz += 1;
+        }
+        return num_f;
+    }
+
+    let mul_rec: i32 = (2097152 + num_average - 1) / num_average;
+    let vm = i32x8::splat(mul_rec);
+    let vzero32 = i32x8::splat(0);
+    let v21 = i32x8::splat(21);
+
+    let mut f: usize = 0;
+    while f + 16 <= num_f {
+        let mut acc = i16x16::splat(0);
+        let mut t: usize = 0;
+        while t < nt {
+            let bc = get_tap(&tap_c, t, nt, lim);
+            let bl = get_tap(&tap_l, t, nt, lim);
+            let br = get_tap(&tap_r, t, nt, lim);
+            let bp = get_tap(&tap_p, t, nt, lim);
+            let bn = get_tap(&tap_n, t, nt, lim);
+            let c = unsafe { u8x16::from_slice_unchecked(mag.split_at(bc + f).1) }.cast::<i16>();
+            let l = unsafe { u8x16::from_slice_unchecked(mag.split_at(bl + f).1) }.cast::<i16>();
+            let r = unsafe { u8x16::from_slice_unchecked(mag.split_at(br + f).1) }.cast::<i16>();
+            let p = unsafe { u8x16::from_slice_unchecked(mag.split_at(bp + f).1) }.cast::<i16>();
+            let n = unsafe { u8x16::from_slice_unchecked(mag.split_at(bn + f).1) }.cast::<i16>();
+            let c2 = c + c;
+            let c4 = c2 + c2;
+            acc = acc + (((c4 - l) - r) - (p + n));
+            t += 1;
+        }
+        let arr = acc.to_array();
+        let lo = i16x8::from_array([arr[0], arr[1], arr[2], arr[3], arr[4], arr[5], arr[6], arr[7]]).cast::<i32>();
+        let hi = i16x8::from_array([arr[8], arr[9], arr[10], arr[11], arr[12], arr[13], arr[14], arr[15]]).cast::<i32>();
+        let qlo = div_mul21_i32x8(lo, vm, vzero32, v21);
+        let qhi = div_mul21_i32x8(hi, vm, vzero32, v21);
+        unsafe { qlo.copy_to_slice_unchecked(scores.split_at_mut(f).1) };
+        unsafe { qhi.copy_to_slice_unchecked(scores.split_at_mut(f + 8).1) };
+        f += 16;
+    }
+
+    while f < num_f {
+        let mut s: i32 = 0;
+        let mut t: usize = 0;
+        while t < nt {
+            let bc = get_tap(&tap_c, t, nt, lim);
+            let bl = get_tap(&tap_l, t, nt, lim);
+            let br = get_tap(&tap_r, t, nt, lim);
+            let bp = get_tap(&tap_p, t, nt, lim);
+            let bn = get_tap(&tap_n, t, nt, lim);
+            let c: i32 = mag[bc + f] as i32;
+            let l: i32 = mag[bl + f] as i32;
+            let r: i32 = mag[br + f] as i32;
+            let p: i32 = mag[bp + f] as i32;
+            let n: i32 = mag[bn + f] as i32;
+            s = s.wrapping_add((((c + c) + (c + c)) - l - r) - (p + n));
+            t += 1;
+        }
+        scores[f] = div_mul21_scalar(s, mul_rec);
+        f += 1;
+    }
+
+    num_f
+}
+
+/// Optimized 16-wide `i16x16` + 8-wide `i32x8` AVX2 FT4 Costas sync row scorer (`0` diff).
+pub fn ft4_sync_scores_row_opt(
+    mag: &[u8],
+    num_blocks: usize,
+    num_bins: usize,
+    time_osr: usize,
+    freq_osr: usize,
+    time_sub: usize,
+    freq_sub: usize,
+    time_offset: i32,
+    scores: &mut [i16],
+) -> usize
+    requires {
+        (0 < num_blocks)
+        × (num_blocks < 4096)
+        × (4 ≤ num_bins)
+        × (num_bins < 4096)
+        × (0 < time_osr)
+        × (time_osr ≤ 16)
+        × (0 < freq_osr)
+        × (freq_osr ≤ 16)
+        × (time_sub < time_osr)
+        × (freq_sub < freq_osr)
+        × ((pos 0 -ℤ pos 100) ≤ℤ time_offset)
+        × (time_offset ≤ℤ pos 100)
+        × (num_blocks * (time_osr * freq_osr * num_bins) ≤ length mag.now)
+        × (num_bins - 3 ≤ length scores.old)
+    }
+    ensures {
+        (length scores.new ≡ length scores.old)
+        × (result ≡ num_bins - 3)
+    }
+{
+    let num_f: usize = num_bins - 3;
+    let block_stride: usize = time_osr * freq_osr * num_bins;
+    let sub_off: usize = (time_sub * freq_osr + freq_sub) * num_bins;
+    let lim: usize = compute_mag_lim(mag.len(), num_blocks, num_bins, time_osr, freq_osr, num_f);
+
+    let mut tap_c: [usize; 16] = [0; 16];
+    let mut tap_l: [usize; 16] = [0; 16];
+    let mut tap_r: [usize; 16] = [0; 16];
+    let mut tap_p: [usize; 16] = [0; 16];
+    let mut tap_n: [usize; 16] = [0; 16];
+    let mut nt: usize = 0;
+    let mut num_average: i32 = 0;
+
+    let mut m: usize = 0;
+    while m < 4 {
+        let mut k: usize = 0;
+        while k < 4 {
+            let block_i: i32 = (1 + 33 * m + k) as i32;
+            let block_abs: i32 = time_offset + block_i;
+            if block_abs >= 0 {
+                let b_u: usize = block_abs as usize;
+                if b_u >= num_blocks {
+                    break;
+                }
+                let row_off: usize = wf_row_offset(
+                    b_u, num_blocks, num_bins, time_osr, freq_osr,
+                    time_sub, freq_sub, block_stride, sub_off,
+                );
+                let sm: usize = ft4_costas_tone(m, k);
+                let base: usize = row_off + sm;
+                let has_l: bool = sm > 0;
+                let has_r: bool = sm < 3;
+                let has_p: bool = k > 0 && b_u > 0;
+                let has_n: bool = k + 1 < 4 && b_u + 1 < num_blocks;
+
+                let off_l: usize = if has_l { base - 1 } else { base };
+                let off_r: usize = if has_r { base + 1 } else { base };
+                let off_p: usize = if has_p { base - block_stride } else { base };
+                let off_n: usize = if has_n { base + block_stride } else { base };
+
+                let dn: i32 = (if has_l { 1 } else { 0 })
+                    + (if has_r { 1 } else { 0 })
+                    + (if has_p { 1 } else { 0 })
+                    + (if has_n { 1 } else { 0 });
+                num_average += dn;
+
+                push_tap(&mut tap_c, nt, base, lim);
+                push_tap(&mut tap_l, nt, off_l, lim);
+                push_tap(&mut tap_r, nt, off_r, lim);
+                push_tap(&mut tap_p, nt, off_p, lim);
+                push_tap(&mut tap_n, nt, off_n, lim);
+                nt += 1;
+            }
+            k += 1;
+        }
+        m += 1;
+    }
+
+    if num_average <= 0 {
+        let vzero16 = i16x16::splat(0);
+        let mut fz: usize = 0;
+        while fz + 16 <= num_f {
+            unsafe { vzero16.copy_to_slice_unchecked(scores.split_at_mut(fz).1) };
+            fz += 16;
+        }
+        while fz < num_f {
+            scores[fz] = 0;
+            fz += 1;
+        }
+        return num_f;
+    }
+
+    let mul_rec: i32 = (2097152 + num_average - 1) / num_average;
+    let vm = i32x8::splat(mul_rec);
+    let vzero32 = i32x8::splat(0);
+    let v21 = i32x8::splat(21);
+
+    let mut f: usize = 0;
+    while f + 16 <= num_f {
+        let mut acc = i16x16::splat(0);
+        let mut t: usize = 0;
+        while t < nt {
+            let bc = get_tap(&tap_c, t, nt, lim);
+            let bl = get_tap(&tap_l, t, nt, lim);
+            let br = get_tap(&tap_r, t, nt, lim);
+            let bp = get_tap(&tap_p, t, nt, lim);
+            let bn = get_tap(&tap_n, t, nt, lim);
+            let c = unsafe { u8x16::from_slice_unchecked(mag.split_at(bc + f).1) }.cast::<i16>();
+            let l = unsafe { u8x16::from_slice_unchecked(mag.split_at(bl + f).1) }.cast::<i16>();
+            let r = unsafe { u8x16::from_slice_unchecked(mag.split_at(br + f).1) }.cast::<i16>();
+            let p = unsafe { u8x16::from_slice_unchecked(mag.split_at(bp + f).1) }.cast::<i16>();
+            let n = unsafe { u8x16::from_slice_unchecked(mag.split_at(bn + f).1) }.cast::<i16>();
+            let c2 = c + c;
+            let c4 = c2 + c2;
+            acc = acc + (((c4 - l) - r) - (p + n));
+            t += 1;
+        }
+        let arr = acc.to_array();
+        let lo = i16x8::from_array([arr[0], arr[1], arr[2], arr[3], arr[4], arr[5], arr[6], arr[7]]).cast::<i32>();
+        let hi = i16x8::from_array([arr[8], arr[9], arr[10], arr[11], arr[12], arr[13], arr[14], arr[15]]).cast::<i32>();
+        let qlo = div_mul21_i32x8(lo, vm, vzero32, v21);
+        let qhi = div_mul21_i32x8(hi, vm, vzero32, v21);
+        unsafe { qlo.copy_to_slice_unchecked(scores.split_at_mut(f).1) };
+        unsafe { qhi.copy_to_slice_unchecked(scores.split_at_mut(f + 8).1) };
+        f += 16;
+    }
+
+    while f < num_f {
+        let mut s: i32 = 0;
+        let mut t: usize = 0;
+        while t < nt {
+            let bc = get_tap(&tap_c, t, nt, lim);
+            let bl = get_tap(&tap_l, t, nt, lim);
+            let br = get_tap(&tap_r, t, nt, lim);
+            let bp = get_tap(&tap_p, t, nt, lim);
+            let bn = get_tap(&tap_n, t, nt, lim);
+            let c: i32 = mag[bc + f] as i32;
+            let l: i32 = mag[bl + f] as i32;
+            let r: i32 = mag[br + f] as i32;
+            let p: i32 = mag[bp + f] as i32;
+            let n: i32 = mag[bn + f] as i32;
+            s = s.wrapping_add((((c + c) + (c + c)) - l - r) - (p + n));
+            t += 1;
+        }
+        scores[f] = div_mul21_scalar(s, mul_rec);
+        f += 1;
+    }
+
+    num_f
+}
+
+#[inline(always)]
+fn fast_tanh_f32x8(x: f32x8) -> f32x8 {
+    let x2 = x * x;
+    let c945 = f32x8::splat(945.0f32);
+    let a = x * (c945 + x2 * (f32x8::splat(105.0f32) + x2));
+    let b = c945 + x2 * (f32x8::splat(420.0f32) + x2 * f32x8::splat(15.0f32));
+    let r = a / b;
+    let hi = x.simd_gt(f32x8::splat(4.97f32)).select(f32x8::splat(1.0f32), r);
+    x.simd_lt(f32x8::splat(-4.97f32)).select(f32x8::splat(-1.0f32), hi)
+}
+
+#[inline(always)]
+fn fast_atanh_f32x8(x: f32x8) -> f32x8 {
+    let x2 = x * x;
+    let c945 = f32x8::splat(945.0f32);
+    let a = x * (c945 + x2 * (f32x8::splat(-735.0f32) + x2 * f32x8::splat(64.0f32)));
+    let b = c945 + x2 * (f32x8::splat(-1050.0f32) + x2 * f32x8::splat(225.0f32));
+    a / b
+}
+
+#[inline(never)]
+fn bp_step_c_opt(cw_pad: &[f32], tov_soa: &[f32], tmp_c: &mut [f32])
+    requires {
+        (176 ≤ length cw_pad.now)
+        × (529 ≤ length tov_soa.now)
+        × (529 ≤ length tmp_c.old)
+    }
+    ensures { length tmp_c.new ≡ length tmp_c.old }
+{
+    let vneg_half = f32x8::splat(-0.5f32);
+    let mut vg: usize = 0;
+    while vg < 22 {
+        let base = vg * 8;
+        let cw = unsafe { f32x8::from_slice_unchecked(cw_pad.split_at(base).1) };
+        let t0 = unsafe { f32x8::from_slice_unchecked(tov_soa.split_at(base).1) };
+        let t1 = unsafe { f32x8::from_slice_unchecked(tov_soa.split_at(176 + base).1) };
+        let t2 = unsafe { f32x8::from_slice_unchecked(tov_soa.split_at(352 + base).1) };
+        let tc0 = fast_tanh_f32x8(((cw + t1) + t2) * vneg_half);
+        unsafe { tc0.copy_to_slice_unchecked(tmp_c.split_at_mut(base).1) };
+        let tc1 = fast_tanh_f32x8(((cw + t0) + t2) * vneg_half);
+        unsafe { tc1.copy_to_slice_unchecked(tmp_c.split_at_mut(176 + base).1) };
+        let tc2 = fast_tanh_f32x8(((cw + t0) + t1) * vneg_half);
+        unsafe { tc2.copy_to_slice_unchecked(tmp_c.split_at_mut(352 + base).1) };
+        vg += 1;
+    }
+    tmp_c[528] = 1.0f32;
+}
+
+#[inline(never)]
+fn bp_gather_c2d_opt(tmp_c: &[f32], toc_to_tov: &[u16], toc_soa: &mut [f32])
+    requires {
+        (529 ≤ length tmp_c.now)
+        × (616 ≤ length toc_to_tov.now)
+        × (617 ≤ length toc_soa.old)
+        × ((i : ℕ) → i < length toc_to_tov.now → get_or toc_to_tov.now i 0 < 529)
+    }
+    ensures { length toc_soa.new ≡ length toc_soa.old }
+{
+    let mut k: usize = 0;
+    while k + 8 <= 616 {
+        let i0 = get_u16_bound(toc_to_tov, k, 529);
+        let i1 = get_u16_bound(toc_to_tov, k + 1, 529);
+        let i2 = get_u16_bound(toc_to_tov, k + 2, 529);
+        let i3 = get_u16_bound(toc_to_tov, k + 3, 529);
+        let i4 = get_u16_bound(toc_to_tov, k + 4, 529);
+        let i5 = get_u16_bound(toc_to_tov, k + 5, 529);
+        let i6 = get_u16_bound(toc_to_tov, k + 6, 529);
+        let i7 = get_u16_bound(toc_to_tov, k + 7, 529);
+        toc_soa[k] = tmp_c[i0];
+        toc_soa[k + 1] = tmp_c[i1];
+        toc_soa[k + 2] = tmp_c[i2];
+        toc_soa[k + 3] = tmp_c[i3];
+        toc_soa[k + 4] = tmp_c[i4];
+        toc_soa[k + 5] = tmp_c[i5];
+        toc_soa[k + 6] = tmp_c[i6];
+        toc_soa[k + 7] = tmp_c[i7];
+        k += 8;
+    }
+}
+
+#[inline(never)]
+fn bp_step_d_opt(toc_soa: &[f32], tmp_v: &mut [f32])
+    requires {
+        (617 ≤ length toc_soa.now)
+        × (617 ≤ length tmp_v.old)
+    }
+    ensures { length tmp_v.new ≡ length tmp_v.old }
+{
+    let vneg_two = f32x8::splat(-2.0f32);
+    let mut cg: usize = 0;
+    while cg < 11 {
+        let base = cg * 56;
+        let c0 = unsafe { f32x8::from_slice_unchecked(toc_soa.split_at(base).1) };
+        let c1 = unsafe { f32x8::from_slice_unchecked(toc_soa.split_at(base + 8).1) };
+        let c2 = unsafe { f32x8::from_slice_unchecked(toc_soa.split_at(base + 16).1) };
+        let c3 = unsafe { f32x8::from_slice_unchecked(toc_soa.split_at(base + 24).1) };
+        let c4 = unsafe { f32x8::from_slice_unchecked(toc_soa.split_at(base + 32).1) };
+        let c5 = unsafe { f32x8::from_slice_unchecked(toc_soa.split_at(base + 40).1) };
+        let c6 = unsafe { f32x8::from_slice_unchecked(toc_soa.split_at(base + 48).1) };
+
+        let p2 = c0 * c1;
+        let p3 = p2 * c2;
+        let p4 = p3 * c3;
+        let p5 = p4 * c4;
+
+        let out6 = vneg_two * fast_atanh_f32x8(p5 * c5);
+        unsafe { out6.copy_to_slice_unchecked(tmp_v.split_at_mut(base + 48).1) };
+        let out5 = vneg_two * fast_atanh_f32x8(p5 * c6);
+        unsafe { out5.copy_to_slice_unchecked(tmp_v.split_at_mut(base + 40).1) };
+        let out4 = vneg_two * fast_atanh_f32x8((p4 * c5) * c6);
+        unsafe { out4.copy_to_slice_unchecked(tmp_v.split_at_mut(base + 32).1) };
+        let out3 = vneg_two * fast_atanh_f32x8(((p3 * c4) * c5) * c6);
+        unsafe { out3.copy_to_slice_unchecked(tmp_v.split_at_mut(base + 24).1) };
+        let out2 = vneg_two * fast_atanh_f32x8((((p2 * c3) * c4) * c5) * c6);
+        unsafe { out2.copy_to_slice_unchecked(tmp_v.split_at_mut(base + 16).1) };
+        let out1 = vneg_two * fast_atanh_f32x8(((((c0 * c2) * c3) * c4) * c5) * c6);
+        unsafe { out1.copy_to_slice_unchecked(tmp_v.split_at_mut(base + 8).1) };
+        let out0 = vneg_two * fast_atanh_f32x8(((((c1 * c2) * c3) * c4) * c5) * c6);
+        unsafe { out0.copy_to_slice_unchecked(tmp_v.split_at_mut(base).1) };
+        cg += 1;
+    }
+    tmp_v[616] = 0.0f32;
+}
+
+#[inline(never)]
+fn bp_gather_d2c_opt(tmp_v: &[f32], edge_to_toc: &[u16], tov_soa: &mut [f32])
+    requires {
+        (617 ≤ length tmp_v.now)
+        × (528 ≤ length edge_to_toc.now)
+        × (529 ≤ length tov_soa.old)
+        × ((i : ℕ) → i < length edge_to_toc.now → get_or edge_to_toc.now i 0 < 617)
+    }
+    ensures { length tov_soa.new ≡ length tov_soa.old }
+{
+    let mut v: usize = 0;
+    while v + 8 <= 528 {
+        let i0 = get_u16_bound(edge_to_toc, v, 617);
+        let i1 = get_u16_bound(edge_to_toc, v + 1, 617);
+        let i2 = get_u16_bound(edge_to_toc, v + 2, 617);
+        let i3 = get_u16_bound(edge_to_toc, v + 3, 617);
+        let i4 = get_u16_bound(edge_to_toc, v + 4, 617);
+        let i5 = get_u16_bound(edge_to_toc, v + 5, 617);
+        let i6 = get_u16_bound(edge_to_toc, v + 6, 617);
+        let i7 = get_u16_bound(edge_to_toc, v + 7, 617);
+        tov_soa[v] = tmp_v[i0];
+        tov_soa[v + 1] = tmp_v[i1];
+        tov_soa[v + 2] = tmp_v[i2];
+        tov_soa[v + 3] = tmp_v[i3];
+        tov_soa[v + 4] = tmp_v[i4];
+        tov_soa[v + 5] = tmp_v[i5];
+        tov_soa[v + 6] = tmp_v[i6];
+        tov_soa[v + 7] = tmp_v[i7];
+        v += 8;
+    }
+}
+
+#[inline(always)]
+fn ldpc_check_unrolled_opt(plain_pad: &[u8], nm_pad: &[u8]) -> i32
+    requires {
+        (176 ≤ length plain_pad.now)
+        × (581 ≤ length nm_pad.now)
+        × ((i : ℕ) → i < length nm_pad.now → get_or nm_pad.now i 0 < 175)
+    }
+    ensures { (pos 0 ≤ℤ result) × (result ≤ℤ pos 83) }
+{
+    let mut errors: i32 = 0;
+    let mut m: usize = 0;
+    while m < 83 {
+        let b = m * 7;
+        let v0 = get_u8_bound(nm_pad, b, 175);
+        let v1 = get_u8_bound(nm_pad, b + 1, 175);
+        let v2 = get_u8_bound(nm_pad, b + 2, 175);
+        let v3 = get_u8_bound(nm_pad, b + 3, 175);
+        let v4 = get_u8_bound(nm_pad, b + 4, 175);
+        let v5 = get_u8_bound(nm_pad, b + 5, 175);
+        let v6 = get_u8_bound(nm_pad, b + 6, 175);
+        let x = plain_pad[v0]
+            ^ plain_pad[v1]
+            ^ plain_pad[v2]
+            ^ plain_pad[v3]
+            ^ plain_pad[v4]
+            ^ plain_pad[v5]
+            ^ plain_pad[v6];
+        if x != 0 {
+            errors += 1;
+        }
+        m += 1;
+    }
+    errors
+}
+
+/// Optimized SoA AVX2 `f32x8` Belief Propagation LDPC(174, 91) decoder (`0 ULP` / `0` diff).
+pub fn bp_decode_opt(
+    codeword: &[f32],
+    nm_pad: &[u8],
+    edge_to_toc: &[u16],
+    toc_to_tov: &[u16],
+    cw_pad: &mut [f32],
+    tov_soa: &mut [f32],
+    toc_soa: &mut [f32],
+    tmp_c: &mut [f32],
+    tmp_v: &mut [f32],
+    plain_pad: &mut [u8],
+    max_iters: i32,
+) -> i32
+    requires {
+        (174 ≤ length codeword.now)
+        × (581 ≤ length nm_pad.now)
+        × (528 ≤ length edge_to_toc.now)
+        × (616 ≤ length toc_to_tov.now)
+        × (176 ≤ length cw_pad.old)
+        × (529 ≤ length tov_soa.old)
+        × (617 ≤ length toc_soa.old)
+        × (529 ≤ length tmp_c.old)
+        × (617 ≤ length tmp_v.old)
+        × (176 ≤ length plain_pad.old)
+        × (pos 0 ≤ℤ max_iters)
+        × (max_iters ≤ℤ pos 1000)
+        × ((i : ℕ) → i < length nm_pad.now → get_or nm_pad.now i 0 < 175)
+        × ((i : ℕ) → i < length edge_to_toc.now → get_or edge_to_toc.now i 0 < 617)
+        × ((i : ℕ) → i < length toc_to_tov.now → get_or toc_to_tov.now i 0 < 529)
+    }
+    ensures {
+        (length cw_pad.new ≡ length cw_pad.old)
+        × (length tov_soa.new ≡ length tov_soa.old)
+        × (length toc_soa.new ≡ length toc_soa.old)
+        × (length tmp_c.new ≡ length tmp_c.old)
+        × (length tmp_v.new ≡ length tmp_v.old)
+        × (length plain_pad.new ≡ length plain_pad.old)
+        × (pos 0 ≤ℤ result)
+        × (result ≤ℤ pos 83)
+    }
+{
+    let mut cwi: usize = 0;
+    while cwi + 8 <= 174 {
+        let v = unsafe { f32x8::from_slice_unchecked(codeword.split_at(cwi).1) };
+        unsafe { v.copy_to_slice_unchecked(cw_pad.split_at_mut(cwi).1) };
+        cwi += 8;
+    }
+    while cwi < 174 {
+        cw_pad[cwi] = codeword[cwi];
+        cwi += 1;
+    }
+    cw_pad[174] = 0.0f32;
+    cw_pad[175] = 0.0f32;
+
+    let vzero = f32x8::splat(0.0f32);
+    let vi0 = i32x8::splat(0);
+    let vi1 = i32x8::splat(1);
+
+    let mut z1: usize = 0;
+    while z1 + 8 <= 528 {
+        unsafe { vzero.copy_to_slice_unchecked(tov_soa.split_at_mut(z1).1) };
+        z1 += 8;
+    }
+    tov_soa[528] = 0.0f32;
+
+    let mut min_errors: i32 = 83;
+    let max_it: usize = max_iters as usize;
+    let mut iter: usize = 0;
+    while iter < max_it {
+        // Step A: 22 × f32x8 hard decision with deferred vector sum reduction
+        let mut psum_vec = vi0;
+        let mut g: usize = 0;
+        while g < 22 {
+            let base = g * 8;
+            let cw = unsafe { f32x8::from_slice_unchecked(cw_pad.split_at(base).1) };
+            let t0 = unsafe { f32x8::from_slice_unchecked(tov_soa.split_at(base).1) };
+            let t1 = unsafe { f32x8::from_slice_unchecked(tov_soa.split_at(176 + base).1) };
+            let t2 = unsafe { f32x8::from_slice_unchecked(tov_soa.split_at(352 + base).1) };
+            let v = ((cw + t0) + t1) + t2;
+            let bv = v.simd_gt(vzero).select(vi1, vi0);
+            let b_u8 = bv.cast::<u8>();
+            unsafe { b_u8.copy_to_slice_unchecked(plain_pad.split_at_mut(base).1) };
+            psum_vec = psum_vec + bv;
+            g += 1;
+        }
+        plain_pad[174] = 0;
+        plain_pad[175] = 0;
+        let ba = psum_vec.to_array();
+        let plain_sum = ba[0].wrapping_add(ba[1])
+            .wrapping_add(ba[2].wrapping_add(ba[3]))
+            .wrapping_add(ba[4].wrapping_add(ba[5]))
+            .wrapping_add(ba[6].wrapping_add(ba[7]));
+        if plain_sum == 0 {
+            break;
+        }
+
+        // Step B: unrolled 7-way XOR syndrome check
+        let errors = ldpc_check_unrolled_opt(plain_pad, nm_pad);
+        if errors < min_errors {
+            min_errors = errors;
+            if errors == 0 {
+                break;
+            }
+        }
+
+        // Step C: AVX2 fast_tanh_f32x8 + contiguous store + unrolled gather C->D
+        bp_step_c_opt(cw_pad, tov_soa, tmp_c);
+        bp_gather_c2d_opt(tmp_c, toc_to_tov, toc_soa);
+
+        // Step D: AVX2 prefix-reused check-node pass + fast_atanh_f32x8 + unrolled gather D->C
+        bp_step_d_opt(toc_soa, tmp_v);
+        bp_gather_d2c_opt(tmp_v, edge_to_toc, tov_soa);
+
+        iter += 1;
+    }
+
+    min_errors
+}
+
+#[inline(always)]
+fn max2_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a } else { b }
+}
+
+fn normalize_log174_opt(log174: &mut [f32])
+    requires { 174 ≤ length log174.old }
+    ensures { length log174.new ≡ length log174.old }
+{
+    let mut sum: f32 = 0.0f32;
+    let mut sum2: f32 = 0.0f32;
+    let mut i: usize = 0;
+    while i < 174 {
+        let v = log174[i];
+        sum = add32(sum, v);
+        sum2 = add32(sum2, mul32(v, v));
+        i += 1;
+    }
+    let inv_n: f32 = div32(1.0f32, 174.0f32);
+    let variance: f32 = mul32(sub32(sum2, mul32(mul32(sum, sum), inv_n)), inv_n);
+    let norm_factor: f32 = div32(24.0f32, variance).sqrt();
+    let vnf = f32x8::splat(norm_factor);
+
+    let mut k: usize = 0;
+    while k + 8 <= 174 {
+        let v = unsafe { f32x8::from_slice_unchecked(log174.split_at(k).1) };
+        let scaled = v * vnf;
+        unsafe { scaled.copy_to_slice_unchecked(log174.split_at_mut(k).1) };
+        k += 8;
+    }
+    while k < 174 {
+        log174[k] = mul32(log174[k], norm_factor);
+        k += 1;
+    }
+}
+
+/// Optimized FT8 LLR extraction (integer `u8` shared-pair max4 + exact offset cancellation) + AVX2 normalization.
+pub fn ft8_extract_norm_opt(
+    mag: &[u8],
+    num_blocks: usize,
+    num_bins: usize,
+    time_osr: usize,
+    freq_osr: usize,
+    time_sub: usize,
+    freq_sub: usize,
+    time_offset: i32,
+    freq_offset: usize,
+    log174: &mut [f32],
+)
+    requires {
+        (0 < num_blocks)
+        × (num_blocks < 4096)
+        × (8 ≤ num_bins)
+        × (num_bins < 4096)
+        × (0 < time_osr)
+        × (time_osr ≤ 16)
+        × (0 < freq_osr)
+        × (freq_osr ≤ 16)
+        × (time_sub < time_osr)
+        × (freq_sub < freq_osr)
+        × (freq_offset + 8 ≤ num_bins)
+        × ((pos 0 -ℤ pos 100) ≤ℤ time_offset)
+        × (time_offset ≤ℤ pos 100)
+        × (num_blocks * (time_osr * freq_osr * num_bins) ≤ length mag.now)
+        × (174 ≤ length log174.old)
+    }
+    ensures { length log174.new ≡ length log174.old }
+{
+    let block_stride: usize = time_osr * freq_osr * num_bins;
+    let sub_off: usize = (time_sub * freq_osr + freq_sub) * num_bins;
+    let vhalf = f32x4::splat(0.5f32);
+
+    let mut k: usize = 0;
+    while k < 58 {
+        let sym_idx: usize = k + if k < 29 { 7 } else { 14 };
+        let bit_idx: usize = 3 * k;
+        let block: i32 = time_offset + (sym_idx as i32);
+        if block < 0 || (block as usize) >= num_blocks {
+            log174[bit_idx] = 0.0f32;
+            log174[bit_idx + 1] = 0.0f32;
+            log174[bit_idx + 2] = 0.0f32;
+        } else {
+            let b_u: usize = block as usize;
+            let row_off: usize = wf_row_offset(
+                b_u, num_blocks, num_bins, time_osr, freq_osr,
+                time_sub, freq_sub, block_stride, sub_off,
+            );
+            let off: usize = row_off + freq_offset;
+            let s0 = mag[off];
+            let s1 = mag[off + 1];
+            let s2 = mag[off + 3];
+            let s3 = mag[off + 2];
+            let s4 = mag[off + 5];
+            let s5 = mag[off + 6];
+            let s6 = mag[off + 4];
+            let s7 = mag[off + 7];
+            let m01 = max2_u8(s0, s1);
+            let m23 = max2_u8(s2, s3);
+            let m45 = max2_u8(s4, s5);
+            let m67 = max2_u8(s6, s7);
+            let d0: i32 = (max2_u8(m45, m67) as i32) - (max2_u8(m01, m23) as i32);
+            let d1: i32 = (max2_u8(m23, m67) as i32) - (max2_u8(m01, m45) as i32);
+            let d2: i32 = (max2_u8(max2_u8(s1, s3), max2_u8(s5, s7)) as i32)
+                - (max2_u8(max2_u8(s0, s2), max2_u8(s4, s6)) as i32);
+            let fv = (i32x4::from_array([d0, d1, d2, 0]).cast::<f32>() * vhalf).to_array();
+            log174[bit_idx] = fv[0];
+            log174[bit_idx + 1] = fv[1];
+            log174[bit_idx + 2] = fv[2];
+        }
+        k += 1;
+    }
+    normalize_log174_opt(log174);
+}
+
+/// Optimized FT4 LLR extraction (integer `u8` max2 + exact offset cancellation) + AVX2 normalization.
+pub fn ft4_extract_norm_opt(
+    mag: &[u8],
+    num_blocks: usize,
+    num_bins: usize,
+    time_osr: usize,
+    freq_osr: usize,
+    time_sub: usize,
+    freq_sub: usize,
+    time_offset: i32,
+    freq_offset: usize,
+    log174: &mut [f32],
+)
+    requires {
+        (0 < num_blocks)
+        × (num_blocks < 4096)
+        × (4 ≤ num_bins)
+        × (num_bins < 4096)
+        × (0 < time_osr)
+        × (time_osr ≤ 16)
+        × (0 < freq_osr)
+        × (freq_osr ≤ 16)
+        × (time_sub < time_osr)
+        × (freq_sub < freq_osr)
+        × (freq_offset + 4 ≤ num_bins)
+        × ((pos 0 -ℤ pos 100) ≤ℤ time_offset)
+        × (time_offset ≤ℤ pos 100)
+        × (num_blocks * (time_osr * freq_osr * num_bins) ≤ length mag.now)
+        × (174 ≤ length log174.old)
+    }
+    ensures { length log174.new ≡ length log174.old }
+{
+    let block_stride: usize = time_osr * freq_osr * num_bins;
+    let sub_off: usize = (time_sub * freq_osr + freq_sub) * num_bins;
+    let vhalf = f32x2::splat(0.5f32);
+
+    let mut k: usize = 0;
+    while k < 87 {
+        let sym_idx: usize = k + if k < 29 { 5 } else if k < 58 { 9 } else { 13 };
+        let bit_idx: usize = 2 * k;
+        let block: i32 = time_offset + (sym_idx as i32);
+        if block < 0 || (block as usize) >= num_blocks {
+            log174[bit_idx] = 0.0f32;
+            log174[bit_idx + 1] = 0.0f32;
+        } else {
+            let b_u: usize = block as usize;
+            let row_off: usize = wf_row_offset(
+                b_u, num_blocks, num_bins, time_osr, freq_osr,
+                time_sub, freq_sub, block_stride, sub_off,
+            );
+            let off: usize = row_off + freq_offset;
+            let s0 = mag[off];
+            let s1 = mag[off + 1];
+            let s2 = mag[off + 3];
+            let s3 = mag[off + 2];
+            let d0: i32 = (max2_u8(s2, s3) as i32) - (max2_u8(s0, s1) as i32);
+            let d1: i32 = (max2_u8(s1, s3) as i32) - (max2_u8(s0, s2) as i32);
+            let fv = (i32x2::from_array([d0, d1]).cast::<f32>() * vhalf).to_array();
+            log174[bit_idx] = fv[0];
+            log174[bit_idx + 1] = fv[1];
+        }
+        k += 1;
+    }
+    normalize_log174_opt(log174);
+}
+
+/// Fused FT8 candidate LLR extraction + normalization + SoA AVX2 BP decode in a single call.
+pub fn ft8_decode_candidate_opt(
+    mag: &[u8],
+    num_blocks: usize,
+    num_bins: usize,
+    time_osr: usize,
+    freq_osr: usize,
+    time_sub: usize,
+    freq_sub: usize,
+    time_offset: i32,
+    freq_offset: usize,
+    nm_pad: &[u8],
+    edge_to_toc: &[u16],
+    toc_to_tov: &[u16],
+    log174: &mut [f32],
+    cw_pad: &mut [f32],
+    tov_soa: &mut [f32],
+    toc_soa: &mut [f32],
+    tmp_c: &mut [f32],
+    tmp_v: &mut [f32],
+    plain_pad: &mut [u8],
+    max_iters: i32,
+) -> i32
+    requires {
+        (0 < num_blocks)
+        × (num_blocks < 4096)
+        × (8 ≤ num_bins)
+        × (num_bins < 4096)
+        × (0 < time_osr)
+        × (time_osr ≤ 16)
+        × (0 < freq_osr)
+        × (freq_osr ≤ 16)
+        × (time_sub < time_osr)
+        × (freq_sub < freq_osr)
+        × (freq_offset + 8 ≤ num_bins)
+        × ((pos 0 -ℤ pos 100) ≤ℤ time_offset)
+        × (time_offset ≤ℤ pos 100)
+        × (num_blocks * (time_osr * freq_osr * num_bins) ≤ length mag.now)
+        × (581 ≤ length nm_pad.now)
+        × (528 ≤ length edge_to_toc.now)
+        × (616 ≤ length toc_to_tov.now)
+        × (174 ≤ length log174.old)
+        × (176 ≤ length cw_pad.old)
+        × (529 ≤ length tov_soa.old)
+        × (617 ≤ length toc_soa.old)
+        × (529 ≤ length tmp_c.old)
+        × (617 ≤ length tmp_v.old)
+        × (176 ≤ length plain_pad.old)
+        × (pos 0 ≤ℤ max_iters)
+        × (max_iters ≤ℤ pos 1000)
+        × ((i : ℕ) → i < length nm_pad.now → get_or nm_pad.now i 0 < 175)
+        × ((i : ℕ) → i < length edge_to_toc.now → get_or edge_to_toc.now i 0 < 617)
+        × ((i : ℕ) → i < length toc_to_tov.now → get_or toc_to_tov.now i 0 < 529)
+    }
+    ensures {
+        (length log174.new ≡ length log174.old)
+        × (length cw_pad.new ≡ length cw_pad.old)
+        × (length tov_soa.new ≡ length tov_soa.old)
+        × (length toc_soa.new ≡ length toc_soa.old)
+        × (length tmp_c.new ≡ length tmp_c.old)
+        × (length tmp_v.new ≡ length tmp_v.old)
+        × (length plain_pad.new ≡ length plain_pad.old)
+        × (pos 0 ≤ℤ result)
+        × (result ≤ℤ pos 83)
+    }
+{
+    ft8_extract_norm_opt(
+        mag, num_blocks, num_bins, time_osr, freq_osr,
+        time_sub, freq_sub, time_offset, freq_offset, log174,
+    );
+    bp_decode_opt(
+        log174, nm_pad, edge_to_toc, toc_to_tov,
+        cw_pad, tov_soa, toc_soa, tmp_c, tmp_v, plain_pad, max_iters,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_costas_row_opt_zero_and_ramp()
+        panics_only_if { ⊤ }
+    {
+        let mag: [u8; 4096] = [0; 4096];
+        let mut scores: [i16; 64] = [0; 64];
+        let n8 = ft8_sync_scores_row_opt(&mag, 10, 40, 1, 1, 0, 0, 0, &mut scores);
+        assert_eq!(n8, 33);
+        assert_eq!(scores[0], 0);
+        assert_eq!(scores[32], 0);
+        let n4 = ft4_sync_scores_row_opt(&mag, 10, 40, 1, 1, 0, 0, 0, &mut scores);
+        assert_eq!(n4, 37);
+        assert_eq!(scores[0], 0);
+        assert_eq!(scores[36], 0);
+    }
+
+    #[test]
+    fn test_muldiv21_signed()
+        panics_only_if { ⊤ }
+    {
+        let d: i32 = 84;
+        let m: i32 = (2097152 + d - 1) / d;
+        assert_eq!(div_mul21_scalar(84 * 255, m), 255);
+        assert_eq!(div_mul21_scalar(-84 * 255, m), -255);
+        assert_eq!(div_mul21_scalar(83, m), 0);
+        assert_eq!(div_mul21_scalar(-83, m), 0);
+        assert_eq!(div_mul21_scalar(84, m), 1);
+        assert_eq!(div_mul21_scalar(-84, m), -1);
+    }
+}

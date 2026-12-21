@@ -1,0 +1,44 @@
+-- Algebraic specifications for `ft8_lib_base` mechanized theorems.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, bit_and, bit_xor, cond, eqb, false, pos, true, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌
+from reals.Rational.Rat use ℚ, 𝟘, 𝟙, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌*◌ as ◌*ℚ◌
+
+-- Rational polynomial coefficients for fast_tanh and fast_atanh (exact over Q).
+-- fast_tanh(x) = a_tanh(x) / b_tanh(x)
+--   a_tanh(x) = x * (c945 + x^2 * (c105 + x^2))
+--   b_tanh(x) = c945 + x^2 * (c420 + c15 * x^2)
+-- fast_atanh(x) = a_atanh(x) / b_atanh(x)
+--   a_atanh(x) = x * (c945 + x^2 * (c_n735 + c64 * x^2))
+--   b_atanh(x) = c945 + x^2 * (c_n1050 + c225 * x^2)
+
+abbrev pub tanh_num_q : ℚ → ℚ → ℚ → ℚ
+tanh_num_q c945 c105 x =
+    let x2 = x *ℚ x in
+    x *ℚ (c945 +ℚ x2 *ℚ (c105 +ℚ x2))
+
+abbrev pub tanh_den_q : ℚ → ℚ → ℚ → ℚ → ℚ
+tanh_den_q c945 c420 c15 x =
+    let x2 = x *ℚ x in
+    c945 +ℚ x2 *ℚ (c420 +ℚ x2 *ℚ c15)
+
+abbrev pub atanh_num_q : ℚ → ℚ → ℚ → ℚ → ℚ
+atanh_num_q c945 cn735 c64 x =
+    let x2 = x *ℚ x in
+    x *ℚ (c945 +ℚ x2 *ℚ (cn735 +ℚ x2 *ℚ c64))
+
+abbrev pub atanh_den_q : ℚ → ℚ → ℚ → ℚ → ℚ
+atanh_den_q c945 cn1050 c225 x =
+    let x2 = x *ℚ x in
+    c945 +ℚ x2 *ℚ (cn1050 +ℚ x2 *ℚ c225)
+
+-- LLR affine magnitude map over Q: mag(u) = u * half - offset
+abbrev pub wf_mag_q : ℚ → ℚ → ℚ → ℚ
+wf_mag_q half off u = u *ℚ half -ℚ off
+
+-- CRC-14 single shift-XOR step on a 14-bit state (masked to 14 bits = 0x3FFF = 16383)
+abbrev pub crc14_step : ℕ → ℕ → ℕ
+crc14_step rem poly =
+    let shifted = (rem * 2) in
+    let top = bit_and rem 8192 in
+    bit_and (cond (eqb top 0) shifted (bit_xor shifted poly)) 16383

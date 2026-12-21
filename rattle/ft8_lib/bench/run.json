@@ -1,0 +1,73 @@
+{
+  "slug": "ft8_lib",
+  "rounds": 15,
+  "seed": 20261221,
+  "cpu": 0,
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "summary": {
+    "ft8_encode": {
+      "orig_us": 0.351,
+      "rattle_opt_us": 0.252,
+      "backport_us": 0.207,
+      "rattle_speedup": 1.3928571428571428,
+      "backport_speedup": 1.6956521739130435,
+      "capture_pct": 145.45454545454547
+    },
+    "ft4_encode": {
+      "orig_us": 0.35,
+      "rattle_opt_us": 0.279,
+      "backport_us": 0.194,
+      "rattle_speedup": 1.254480286738351,
+      "backport_speedup": 1.804123711340206,
+      "capture_pct": 219.71830985915503
+    },
+    "bp_decode_weak": {
+      "orig_us": 12.285,
+      "rattle_opt_us": 3.444,
+      "backport_us": 4.863,
+      "rattle_speedup": 3.5670731707317076,
+      "backport_speedup": 2.526218383713757,
+      "capture_pct": 83.94977943671529
+    },
+    "bp_decode_25iter": {
+      "orig_us": 60.192,
+      "rattle_opt_us": 16.153,
+      "backport_us": 23.088,
+      "rattle_speedup": 3.7263666192038634,
+      "backport_speedup": 2.607068607068607,
+      "capture_pct": 84.2525942914235
+    },
+    "ft8_find_candidates_140": {
+      "orig_us": 2584.497,
+      "rattle_opt_us": 133.842,
+      "backport_us": 251.075,
+      "rattle_speedup": 19.310059622540006,
+      "backport_speedup": 10.293724982574927,
+      "capture_pct": 95.21625851047986
+    },
+    "ft4_find_candidates_20": {
+      "orig_us": 573.781,
+      "rattle_opt_us": 48.461,
+      "backport_us": 75.866,
+      "rattle_speedup": 11.840056953013763,
+      "backport_speedup": 7.563084912872696,
+      "capture_pct": 94.78317977613645
+    },
+    "ft8_decode_140_cands": {
+      "orig_us": 6421.207,
+      "rattle_opt_us": 1592.218,
+      "backport_us": 2301.524,
+      "rattle_speedup": 4.032869242779569,
+      "backport_speedup": 2.789980465117896,
+      "capture_pct": 85.31150102019285
+    },
+    "end_to_end_sum": {
+      "orig_us": 9646.83,
+      "rattle_opt_us": 1793.101,
+      "backport_us": 2658.876,
+      "rattle_speedup": 5.379970230343968,
+      "backport_speedup": 3.6281609221340143,
+      "capture_pct": 88.97625573787943
+    }
+  }
+}
