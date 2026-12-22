@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DEMO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORK="$DEMO_DIR/work"
+
+if [[ ! -x "$WORK/bin/aether-ft8" ]]; then
+    "$DEMO_DIR/build"
+fi
+
+PIN_CPU="${PIN_CPU:-0}"
+
+exec taskset -c "$PIN_CPU" python3 "$DEMO_DIR/bench_ft8.py" \
+    --cpu "$PIN_CPU" \
+    --out "$DEMO_DIR/results.json" \
+    "$@"

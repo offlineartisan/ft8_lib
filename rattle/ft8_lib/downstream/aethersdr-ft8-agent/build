@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DEMO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$DEMO_DIR/../../../.." && pwd)"
+UPSTREAM_FT8_DIR="$REPO_ROOT/dsp_flow/ft8_lib/upstream"
+WORK="$DEMO_DIR/work"
+AETHER_AGENT_DIR="$WORK/aethersdr/tools/ft8-agent"
+AETHER_FT8_DIR="$AETHER_AGENT_DIR/ft8_lib"
+RATTLE_SO="$REPO_ROOT/prototypes/bazel-bin/ft8_lib/libft8_lib_rattle.so"
+
+"$DEMO_DIR/fetch"
+
+if [[ ! -f "$RATTLE_SO" ]]; then
+    echo "Building proved Rattle library //ft8_lib:libft8_lib_rattle.so..."
+    (cd "$REPO_ROOT/prototypes" && bazel build //ft8_lib:libft8_lib_rattle.so)
+fi
+
+CFLAGS="-O3 -DNDEBUG -std=gnu11 -fPIC -DHAVE_STPCPY -I$AETHER_AGENT_DIR -I$AETHER_FT8_DIR"
+mkdir -p "$WORK/objs" "$WORK/bin" \
+    "$WORK/install-stock/lib" \
+    "$WORK/install-rattle/lib" \
+    "$WORK/install-backport/lib" \
+    "$WORK/install-profile/lib"
+
+echo "[1/6] Compiling unmodified vendored ft8_lib objects (-O3 -DNDEBUG)..."
+BASE_SRCS=(
+    "ft8/constants.c"
+    "ft8/message.c"
+    "ft8/text.c"
+    "common/monitor.c"
+    "common/wave.c"
+    "fft/kiss_fft.c"
+    "fft/kiss_fftr.c"
+)
+BASE_OBJS=()
+for rel in "${BASE_SRCS[@]}"; do
+    obj="$WORK/objs/$(basename "${rel%.c}").o"
+    cc $CFLAGS -w -c "$AETHER_FT8_DIR/$rel" -o "$obj"
+    BASE_OBJS+=("$obj")
+done
+
+# Arm A (stock): unmodified upstream decode.c, ldpc.c, crc.c
+cc $CFLAGS -w -c "$AETHER_FT8_DIR/ft8/decode.c" -o "$WORK/objs/decode_stock.o"
+cc $CFLAGS -w -c "$AETHER_FT8_DIR/ft8/ldpc.c"   -o "$WORK/objs/ldpc_stock.o"
+cc $CFLAGS -w -c "$AETHER_FT8_DIR/ft8/crc.c"    -o "$WORK/objs/crc_stock.o"
+
+cc -shared -Wl,-soname,libft8.so -o "$WORK/install-stock/lib/libft8.so" \
+    "${BASE_OBJS[@]}" \
+    "$WORK/objs/decode_stock.o" \
+    "$WORK/objs/ldpc_stock.o" \
+    "$WORK/objs/crc_stock.o" \
+    -lm
+
+# Stock fallback objects (renamed symbols) for B1, B2, and profile arms
+cc $CFLAGS -w \
+    -Dftx_find_candidates=stock_ftx_find_candidates \
+    -Dftx_decode_candidate=stock_ftx_decode_candidate \
+    -Dbp_decode=stock_bp_decode \
+    -Dftx_compute_crc=stock_ftx_compute_crc \
+    -c "$AETHER_FT8_DIR/ft8/decode.c" -o "$WORK/objs/decode_fallback.o"
+cc $CFLAGS -w -Dbp_decode=stock_bp_decode \
+    -c "$AETHER_FT8_DIR/ft8/ldpc.c" -o "$WORK/objs/ldpc_fallback.o"
+cc $CFLAGS -w -Dftx_compute_crc=stock_ftx_compute_crc \
+    -c "$AETHER_FT8_DIR/ft8/crc.c" -o "$WORK/objs/crc_fallback.o"
+
+FALLBACK_OBJS=(
+    "${BASE_OBJS[@]}"
+    "$WORK/objs/decode_fallback.o"
+    "$WORK/objs/ldpc_fallback.o"
+    "$WORK/objs/crc_fallback.o"
+)
+
+echo "[2/6] Building Arm B1 (Proved Rattle Opt libft8.so)..."
+cp -f "$RATTLE_SO" "$WORK/install-rattle/lib/libft8_lib_rattle.so"
+cc $CFLAGS -Wall -Wextra -c "$DEMO_DIR/adapter_rattle.c" -o "$WORK/objs/adapter_rattle.o"
+cc -shared -Wl,-soname,libft8.so -o "$WORK/install-rattle/lib/libft8.so" \
+    "${FALLBACK_OBJS[@]}" \
+    "$WORK/objs/adapter_rattle.o" \
+    -L"$WORK/install-rattle/lib" -lft8_lib_rattle \
+    -Wl,-rpath,'$ORIGIN' -lm -lpthread
+
+echo "[3/6] Building Arm B2 (Pure-Rust Backport libft8.so, zero Rattle dep)..."
+CARGO_TARGET_DIR="$WORK/cargo-target" cargo build \
+    --manifest-path "$DEMO_DIR/backport_ffi/Cargo.toml" \
+    --release --offline
+cc $CFLAGS -Wall -Wextra -c "$DEMO_DIR/adapter_backport.c" -o "$WORK/objs/adapter_backport.o"
+cc -shared -Wl,-soname,libft8.so -o "$WORK/install-backport/lib/libft8.so" \
+    "${FALLBACK_OBJS[@]}" \
+    "$WORK/objs/adapter_backport.o" \
+    "$WORK/cargo-target/release/libft8_backport_ffi.a" \
+    -lm -lpthread -ldl
+
+echo "[4/6] Building Gate-P profiling shim (stock + nanosecond timer)..."
+cc $CFLAGS -Wall -Wextra -c "$DEMO_DIR/adapter_profile.c" -o "$WORK/objs/adapter_profile.o"
+cc -shared -Wl,-soname,libft8.so -o "$WORK/install-profile/lib/libft8.so" \
+    "${FALLBACK_OBJS[@]}" \
+    "$WORK/objs/adapter_profile.o" \
+    -lm
+
+echo "[5/6] Building unmodified AetherSDR aether-ft8 binary (dynamically linked to libft8.so)..."
+cc $CFLAGS -Wall -Wextra -c "$AETHER_AGENT_DIR/agent.c"    -o "$WORK/objs/agent.o"
+cc $CFLAGS -w            -c "$AETHER_AGENT_DIR/grayline.c" -o "$WORK/objs/grayline.o"
+cc -O3 -DNDEBUG -o "$WORK/bin/aether-ft8" \
+    "$WORK/objs/agent.o" "$WORK/objs/grayline.o" \
+    -L"$WORK/install-stock/lib" -lft8 -lm -lpthread
+
+echo "[6/6] Building Gate-R kernel harness and upstream test_ft8 (linked to libft8.so)..."
+cc $CFLAGS -Wall -Wextra -c "$DEMO_DIR/gate_r_bench.c" -o "$WORK/objs/gate_r_bench.o"
+cc -O3 -DNDEBUG -o "$WORK/bin/gate_r_bench" \
+    "$WORK/objs/gate_r_bench.o" \
+    -L"$WORK/install-stock/lib" -lft8 -lm -ldl
+
+# Upstream test_ft8 (includes encode.c from upstream since AetherSDR pruned TX encode.c)
+cc -O3 -DNDEBUG -std=gnu11 -DHAVE_STPCPY -I"$UPSTREAM_FT8_DIR" -c "$UPSTREAM_FT8_DIR/ft8/encode.c" -o "$WORK/objs/upstream_encode.o"
+cc -O3 -DNDEBUG -std=gnu11 -DHAVE_STPCPY -I"$UPSTREAM_FT8_DIR" -c "$UPSTREAM_FT8_DIR/test/test.c"  -o "$WORK/objs/upstream_test.o"
+cc -O3 -DNDEBUG -o "$WORK/bin/test_ft8" \
+    "$WORK/objs/upstream_test.o" "$WORK/objs/upstream_encode.o" \
+    -L"$WORK/install-stock/lib" -lft8 -lm
+
+echo "Done! Libraries and binaries built:"
+ls -lh "$WORK"/install-{stock,rattle,backport,profile}/lib/libft8.so "$WORK"/bin/{aether-ft8,gate_r_bench,test_ft8}
+LD_LIBRARY_PATH="$WORK/install-rattle/lib" ldd "$WORK/bin/aether-ft8" | grep -E "libft8" || true

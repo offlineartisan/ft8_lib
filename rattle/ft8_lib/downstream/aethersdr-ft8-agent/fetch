@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DEMO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$DEMO_DIR/../../../.." && pwd)"
+WORK="$DEMO_DIR/work"
+AETHER_DIR="$WORK/aethersdr"
+UPSTREAM_WAV_DIR="$REPO_ROOT/dsp_flow/ft8_lib/upstream/test/wav"
+
+# Pinned AetherSDR commit (includes tools/ft8-agent with vendored kgoba/ft8_lib@9fec6ca)
+AETHER_REPO="https://github.com/aethersdr/AetherSDR.git"
+AETHER_COMMIT="274c00923270cb98fb783e6e5aff32357e8fe155"
+
+mkdir -p "$WORK"
+
+if [[ ! -d "$AETHER_DIR/.git" ]]; then
+    echo "Fetching aethersdr/AetherSDR (sparse tools/ft8-agent) @ $AETHER_COMMIT..."
+    git clone --filter=blob:none --no-checkout --sparse "$AETHER_REPO" "$AETHER_DIR"
+    git -C "$AETHER_DIR" sparse-checkout set tools/ft8-agent
+    git -C "$AETHER_DIR" fetch --depth 1 origin "$AETHER_COMMIT"
+    git -C "$AETHER_DIR" checkout --detach "$AETHER_COMMIT"
+else
+    cur="$(git -C "$AETHER_DIR" rev-parse HEAD)"
+    if [[ "$cur" != "$AETHER_COMMIT" ]]; then
+        git -C "$AETHER_DIR" fetch --depth 1 origin "$AETHER_COMMIT"
+        git -C "$AETHER_DIR" checkout --detach "$AETHER_COMMIT"
+    fi
+fi
+
+# Verify upstream off-air WAV dataset is present
+if [[ ! -d "$UPSTREAM_WAV_DIR" ]]; then
+    echo "ERROR: Missing upstream WAV directory: $UPSTREAM_WAV_DIR" >&2
+    exit 1
+fi
+
+wav_count="$(find "$UPSTREAM_WAV_DIR" -name '*.wav' | wc -l)"
+echo "AetherSDR @ $(git -C "$AETHER_DIR" rev-parse HEAD)"
+echo "Upstream WAV corpus: $wav_count WAV files in $UPSTREAM_WAV_DIR"
