@@ -7,6 +7,7 @@
 
 #include "ft8/text.h"
 #include "ft8/encode.h"
+#include "ft8/decode.h"
 #include "ft8/constants.h"
 
 #include "fft/kiss_fftr.h"
@@ -232,6 +233,59 @@ void test_msg(const char* message_text, ftx_message_type_t expected_type, const 
     TEST_END;
 }
 
+static void test_ft8_short_capture(void)
+{
+    printf("Testing FT8 short capture\n");
+    ftx_message_t tx, rx;
+    uint8_t tones[FT8_NN];
+    ftx_message_init(&tx);
+    CHECK(ftx_message_encode(&tx, NULL, "CQ K7IHZ DM43") == FTX_MESSAGE_RC_OK);
+    ft8_encode(tx.payload, tones);
+    tones[FT8_LENGTH_SYNC] ^= 1; // Require LDPC correction of the first data symbol.
+
+    // Stop one symbol early and put the signal at the last possible frequency.
+    enum
+    {
+        bins = 24,
+        blocks = FT8_NN - 1,
+        offset = bins - 8
+    };
+    // Leave room for the search to start up to 10 symbols before the capture.
+    WF_ELEM_T mag[(blocks + 10) * bins] = { 0 };
+    ftx_waterfall_t wf = {
+        .max_blocks = blocks,
+        .num_blocks = blocks,
+        .num_bins = bins,
+        .time_osr = 1,
+        .freq_osr = 1,
+        .mag = mag + 10 * bins,
+        .block_stride = bins,
+        .protocol = FTX_PROTOCOL_FT8,
+    };
+#ifdef WATERFALL_USE_PHASE
+    const WF_ELEM_T peak = { .mag = 10.0f };
+#else
+    const WF_ELEM_T peak = 20;
+#endif
+    for (int i = 0; i < blocks; ++i)
+    {
+        wf.mag[i * bins + offset + tones[i]] = peak;
+    }
+
+    // Every available sync comparison contributes 20, exactly the minimum score.
+    ftx_candidate_t cand;
+    int count = ftx_find_candidates(&wf, 1, &cand, 20);
+    CHECK_EQ_VAL(count, 1);
+    CHECK_EQ_VAL(cand.score, 20);
+    CHECK_EQ_VAL(cand.time_offset, 0);
+    CHECK_EQ_VAL(cand.freq_offset, offset);
+
+    ftx_decode_status_t status;
+    CHECK(ftx_decode_candidate(&wf, &cand, 10, &rx, &status));
+    CHECK(memcmp(rx.payload, tx.payload, sizeof(tx.payload)) == 0);
+    TEST_END;
+}
+
 #define SIZEOF_ARRAY(x) (sizeof(x) / sizeof((x)[0]))
 
 int main()
@@ -282,5 +336,6 @@ int main()
     test_msg("CQ 123 LB2JK JO59", FTX_MESSAGE_TYPE_STANDARD,
              "CQ 123 LB2JK JO59", &hash_if);
 
+    test_ft8_short_capture();
     return 0;
 }
